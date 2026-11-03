@@ -41,6 +41,7 @@ import json
 import logging
 import os
 import platform as _platform
+import queue
 import random
 import re
 import shutil
@@ -130,13 +131,7 @@ def local_ipv4s() -> list:
         if ip and ip not in ips and not ip.startswith("127.") and ip != "0.0.0.0":
             ips.append(ip)
 
-    try:
-        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
-            add(info[4][0])
-    except OSError:
-        pass
-
-    # 用一个不会真正发包的 UDP connect 找到默认出口地址
+    # 用一个不会真正发包的 UDP connect 找到默认出口地址（优先级最高）
     for probe in ("223.5.5.5", "8.8.8.8", "114.114.114.114"):
         try:
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -147,6 +142,12 @@ def local_ipv4s() -> list:
                 s.close()
         except OSError:
             pass
+
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            add(info[4][0])
+    except OSError:
+        pass
     return ips
 
 
@@ -211,6 +212,8 @@ def sanitize_component(name: str, for_windows: bool = None) -> str:
     if for_windows is None:
         for_windows = IS_WINDOWS
     name = (name or "").replace("\x00", "")
+    # 单个分量里绝不允许出现路径分隔符
+    name = name.replace("/", "_").replace("\\", "_")
     # 去掉控制字符
     name = "".join(ch for ch in name if ord(ch) >= 32 and ord(ch) != 0x7F)
     if for_windows:
@@ -247,12 +250,11 @@ def safe_join(base: str, rel: str) -> str:
     parts = split_rel_path(rel)
     if not parts:
         return ""
-    path = os.path.join(base, *parts)
     base_abs = os.path.abspath(base)
-    path_abs = os.path.abspath(path)
+    path_abs = os.path.join(base_abs, *parts)
     if path_abs != base_abs and not path_abs.startswith(base_abs + os.sep):
         return ""
-    return path
+    return path_abs
 
 
 def unique_path(path: str) -> str:
@@ -641,11 +643,21 @@ class Console(object):
         "grey": "\033[90m",
     }
 
-    def __init__(self, color=True, time_format="%H:%M:%S"):
+    def __init__(self, color=True, time_format="%H:%M:%S", sink=None):
         self.time_format = time_format
         self.color = bool(color) and self._isatty()
         self._lock = threading.Lock()
         self.quiet = False
+        self.sink = sink   # TUI 模式下把所有输出转成事件
+
+    def _to_sink(self, ev):
+        if not self.sink:
+            return False
+        try:
+            self.sink(ev)
+        except Exception:
+            pass
+        return True
 
     @staticmethod
     def _isatty() -> bool:
@@ -668,24 +680,36 @@ class Console(object):
                 pass
 
     def info(self, text):
+        if self._to_sink({"type": "log", "level": "info", "text": text}):
+            return
         if not self.quiet:
             self.write(self.c("[i] ", "blue") + text)
 
     def ok(self, text):
+        if self._to_sink({"type": "log", "level": "ok", "text": text}):
+            return
         if not self.quiet:
             self.write(self.c("[+] ", "green") + text)
 
     def warn(self, text):
+        if self._to_sink({"type": "warn", "text": text}):
+            return
         self.write(self.c("[!] ", "yellow") + text)
 
     def error(self, text):
+        if self._to_sink({"type": "error", "text": text}):
+            return
         self.write(self.c("[x] ", "red") + text)
 
     def raw(self, text):
+        if self._to_sink({"type": "log", "level": "info", "text": text}):
+            return
         self.write(text)
 
     def event(self, ev: dict):
         """打印一个来自网络的事件。"""
+        if self._to_sink(ev):
+            return
         t = ev.get("type")
         ts = self.c(now_str(self.time_format), "grey")
         if t == "msg":
@@ -1429,6 +1453,17 @@ class V2Session(object):
         if delay > 0:
             await asyncio.sleep(delay)
 
+    async def send_paths_or_files(self, paths):
+        async with self.transfer_lock:
+            for p in paths:
+                p = os.path.abspath(os.path.expanduser(p))
+                if os.path.isdir(p):
+                    await self.send_dir(p)
+                elif os.path.isfile(p):
+                    await self.send_file(p)
+                else:
+                    raise ProtErr("路径不存在: %s" % p)
+
     async def send_file(self, path: str, arcname: str = ""):
         path = os.path.abspath(os.path.expanduser(path))
         if not os.path.isfile(path):
@@ -1575,6 +1610,9 @@ class Node(object):
         self.peer_timeout = max(5.0, float(net.get("peer_timeout", 60)))
         self.broadcast_extra = list(net.get("broadcast_addresses") or [])
         self.unicast_hello = bool(net.get("unicast_hello", True))
+        self.announce_enabled = bool(net.get("announce", True))
+        self.announce_peers = list(net.get("announce_peers") or [])
+        self.discovery_wait = max(0.5, float(net.get("discovery_wait", 5)))
 
         self.cfg_connect_timeout = float(tr.get("connect_timeout", 8))
         self.cfg_ack_timeout = float(tr.get("ack_timeout", 120))
@@ -1613,9 +1651,35 @@ class Node(object):
             self._ready.set()
         finally:
             try:
+                self.loop.run_until_complete(self._aclose())
+            except Exception:
+                pass
+            try:
                 self.loop.run_until_complete(self.loop.shutdown_asyncgens())
             except Exception:
                 pass
+            try:
+                self.loop.close()
+            except Exception:
+                pass
+
+    async def _aclose(self):
+        """取消所有任务、关闭监听与 UDP，避免线程退出时报 pending 任务。"""
+        for srv in self._servers:
+            try:
+                srv.close()
+            except Exception:
+                pass
+        for tr in self._udp.values():
+            try:
+                tr.close()
+            except Exception:
+                pass
+        tasks = [t for t in asyncio.all_tasks(self.loop) if t is not asyncio.current_task(self.loop)]
+        for t in tasks:
+            t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _amain(self):
         self._stop_event = asyncio.Event()
@@ -1681,6 +1745,7 @@ class Node(object):
     def _on_udp(self, proto, data, addr):
         if not data:
             return
+        LOG.debug("UDP %s 收到 type=%d len=%d from %s", proto, data[0], len(data), addr)
         mtype = data[0]
         try:
             text = decode_utf8(data[1:])
@@ -1700,10 +1765,13 @@ class Node(object):
             if mac == self.identity.mac:
                 return
             ip = addr[0] if _valid_ipv4(addr[0]) else ""
-            peer = self._register_v1_peer(name, host, mac, plat, ip)
+            self._register_v1_peer(name, host, mac, plat, ip)
             if mtype == V1_UDP_HELLO and self.unicast_hello:
-                payload = bytes([V1_UDP_UNICAST]) + text.encode("utf-8")
-                self._udp_send("v1", payload, addr[0])
+                # 应答的是「本机」签名（与传书 sayHello(sender) 的行为一致）
+                payload = (bytes([V1_UDP_UNICAST]) +
+                           self.identity.signature_v1().encode("utf-8"))
+                # 正常情况对方也监听 9695；回包直接发回来源端口，便于同一台机器上测试
+                self._udp_send("v1", payload, addr[0], addr[1])
             return
         if mtype == V1_UDP_BYE:
             if len(parts) >= 4:
@@ -1728,11 +1796,13 @@ class Node(object):
             if len(parts) >= 2:
                 self._remove_peer("v2", parts[1])
 
-    def _udp_send(self, proto, payload, ip):
+    def _udp_send(self, proto, payload, ip, port=0):
         transport = self._udp.get(proto)
         if not transport:
             return False
-        port = self.v1_udp_port if proto == "v1" else self.v2_udp_port
+        if not port:
+            port = self.v1_udp_port if proto == "v1" else self.v2_udp_port
+        LOG.debug("UDP %s 发送 %d 字节 -> %s:%d", proto, len(payload), ip, port)
         try:
             transport.sendto(payload, (ip, port))
             return True
@@ -1740,7 +1810,42 @@ class Node(object):
             LOG.debug("UDP 发送失败 %s:%d %s", ip, port, e)
             return False
 
+    def announce(self, ip: str, proto: str = "", port: int = 0):
+        """向指定地址发送单播上线包（用于测试或跨网段手动通告）。"""
+        if proto in ("", "v1"):
+            self._udp_send("v1", bytes([V1_UDP_HELLO]) +
+                           self.identity.signature_v1().encode("utf-8"),
+                           ip, port or self.v1_udp_port)
+        if proto in ("", "v2"):
+            self._udp_send("v2", bytes([V2_UDP_HELLO]) +
+                           self.identity.hello_v2(self.advertise_ip, self.v2_tcp_port).encode("utf-8"),
+                           ip, port or self.v2_udp_port)
+
+    def announce_to(self, spec: str):
+        """向 "IP" 或 "IP:端口" 发送上线包（跨网段/同机测试用）。"""
+        spec = (spec or "").strip()
+        if not spec:
+            return
+        ip, _, port = spec.partition(":")
+        try:
+            port_num = int(port) if port else 0
+        except ValueError:
+            port_num = 0
+        if not _valid_ipv4(ip):
+            LOG.warning("忽略无效的 --peer 地址: %s", spec)
+            return
+        # 不指定端口时用协议标准端口（传书固定监听 9695 / 39900）
+        self.announce(ip, "v1", port_num or V1_UDP_PORT)
+        self.announce(ip, "v2", port_num or V2_UDP_PORT)
+
     def send_hello(self):
+        for spec in self.announce_peers:
+            try:
+                self.announce_to(spec)
+            except Exception as e:
+                LOG.debug("向 %s 发送上线包失败: %s", spec, e)
+        if not self.announce_enabled:
+            return
         if self.v1_enabled and "v1" in self._udp:
             payload = bytes([V1_UDP_HELLO]) + self.identity.signature_v1().encode("utf-8")
             for t in self._bcast_targets:
@@ -1762,15 +1867,17 @@ class Node(object):
                 self._udp_send("v2", payload, t)
 
     def _unicast_hello(self, peer):
+        """直连前先告诉对方“我在”，传书需要好友在列表里才能建会话。"""
         if not self.unicast_hello:
             return
         if peer.proto == "v1":
             self._udp_send("v1", bytes([V1_UDP_UNICAST]) +
-                           self.identity.signature_v1().encode("utf-8"), peer.ip)
+                           self.identity.signature_v1().encode("utf-8"),
+                           peer.ip, V1_UDP_PORT)
         else:
             self._udp_send("v2", bytes([V2_UDP_HELLO]) +
                            self.identity.hello_v2(self.advertise_ip, self.v2_tcp_port).encode("utf-8"),
-                           peer.ip)
+                           peer.ip, V2_UDP_PORT)
 
     async def _hello_loop(self):
         while not self._stop_event.is_set():
@@ -1800,7 +1907,8 @@ class Node(object):
         with self._peer_lock:
             p = self._peers.get(key)
             if p is None:
-                p = Peer("v1", mac, name, host, platform, ip, self.v1_tcp_port, mac=mac)
+                # v1 协议不携带端口，固定用 9696 连接对方
+                p = Peer("v1", mac, name, host, platform, ip, V1_TCP_PORT, mac=mac)
                 p.timeout = self.peer_timeout
                 self._peers[key] = p
                 is_new = True
@@ -1827,7 +1935,7 @@ class Node(object):
             p = self._peers.get(key)
             if p is None:
                 p = Peer("v2", uuid_str, name or ("未知设备 %s" % (uuid_str[:8])),
-                         "", platform, ip, port or self.v2_tcp_port, uuid_str=uuid_str)
+                         "", platform, ip, port or V2_TCP_PORT, uuid_str=uuid_str)
                 p.timeout = self.peer_timeout
                 self._peers[key] = p
                 is_new = True
@@ -1858,21 +1966,29 @@ class Node(object):
         return items
 
     def resolve(self, target: str, proto: str = "auto") -> Peer:
-        """按 IP / 昵称 / key / 序号 找到好友；找不到 IP 时返回临时 Peer。"""
+        """按 IP[:端口] / 昵称 / key / 序号 找到好友；找不到时返回临时 Peer。"""
         target = (target or "").strip()
         if not target:
-            raise ProtErr("请用 --to 指定好友")
+            raise ProtErr("请用 --to 指定好友（IP、昵称或序号）")
         peers = self.peers()
+        if proto in ("v1", "v2"):
+            peers = [p for p in peers if p.proto == proto]
         chosen = None
-        if re.match(r"^\d+$", target) and 1 <= int(target) <= len(peers):
-            chosen = peers[int(target) - 1]
-        elif _valid_ipv4(target):
-            matches = [p for p in peers if p.ip == target]
-            if matches:
+        explicit_port = 0
+
+        m = re.match(r"^(\d{1,3}(?:\.\d{1,3}){3})(?::(\d+))?$", target)
+        if m:
+            ip = m.group(1)
+            explicit_port = int(m.group(2) or 0)
+            matches = [p for p in peers if p.ip == ip]
+            if matches and not explicit_port:
                 matches.sort(key=lambda p: p.last_seen, reverse=True)
                 chosen = matches[0]
             else:
-                chosen = Peer("auto", "ip:" + target, name=target, ip=target, port=0)
+                chosen = Peer(proto if proto in ("v1", "v2") else "auto", "ip:" + ip,
+                              name=target, ip=ip, port=explicit_port)
+        elif re.match(r"^\d+$", target) and 1 <= int(target) <= len(peers):
+            chosen = peers[int(target) - 1]
         else:
             low = target.lower()
             cands = [p for p in peers if low in p.name.lower() or low == p.key.lower()
@@ -1887,11 +2003,11 @@ class Node(object):
                     names = "、".join(p.describe() for p in cands[:5])
                     raise ProtErr("好友 %r 不唯一：%s" % (target, names))
             chosen = cands[0]
-        if proto in ("v1", "v2"):
-            if chosen.proto != proto:
-                chosen = Peer(proto, chosen.key, chosen.name, chosen.host, chosen.platform,
-                              chosen.ip, chosen.port, chosen.mac, chosen.uuid)
-                chosen.port = self.v1_tcp_port if proto == "v1" else self.v2_tcp_port
+
+        if proto in ("v1", "v2") and chosen.proto != proto:
+            default_port = self.v1_tcp_port if proto == "v1" else self.v2_tcp_port
+            chosen = Peer(proto, chosen.key, chosen.name, chosen.host, chosen.platform,
+                          chosen.ip, explicit_port or default_port, chosen.mac, chosen.uuid)
         return chosen
 
     # ---------------- 连接与会话 ----------------
@@ -2052,11 +2168,25 @@ class Node(object):
         fut = asyncio.run_coroutine_threadsafe(coro, self.loop)
         return fut.result(timeout)
 
+    async def _resolve_wait(self, target, proto):
+        """按昵称/序号发送时，先等一会儿好友列表（广播是异步的）。"""
+        ip_part = (target or "").split(":")[0]
+        if _valid_ipv4(ip_part):
+            return self.resolve(target, proto)
+        deadline = self.loop.time() + self.discovery_wait
+        while True:
+            try:
+                return self.resolve(target, proto)
+            except ProtErr:
+                if self.loop.time() >= deadline:
+                    raise
+                await asyncio.sleep(0.15)
+
     def send_text(self, target, text, proto="auto", timeout=120):
         return self._run(self._send_text(target, text, proto), timeout)
 
     async def _send_text(self, target, text, proto):
-        peer = self.resolve(target, proto)
+        peer = await self._resolve_wait(target, proto)
         sess = await self._ensure_session(peer)
         await sess.send_text(text)
         self.console.event({"type": "sent", "peer": peer, "text": text})
@@ -2067,7 +2197,7 @@ class Node(object):
         return self._run(self._send_paths(target, paths, proto), timeout)
 
     async def _send_paths(self, target, paths, proto):
-        peer = self.resolve(target, proto)
+        peer = await self._resolve_wait(target, proto)
         sess = await self._ensure_session(peer)
         if sess.proto != peer.proto:
             raise ProtErr("协议不一致")
@@ -2094,4 +2224,1263 @@ class Node(object):
         return max(120, int(total / (1024 * 1024)) + 120)
 
 
-# === APPEND HERE ===
+# ============================================================================
+# 10. 终端显示工具
+# ============================================================================
+
+
+def char_width(ch: str) -> int:
+    import unicodedata
+    if unicodedata.combining(ch):
+        return 0
+    if unicodedata.east_asian_width(ch) in ("W", "F"):
+        return 2
+    return 1
+
+
+def disp_width(text: str) -> int:
+    return sum(char_width(c) for c in text)
+
+
+def truncate_display(text: str, width: int) -> str:
+    out = []
+    used = 0
+    for ch in text:
+        w = char_width(ch)
+        if used + w > width:
+            break
+        out.append(ch)
+        used += w
+    return "".join(out)
+
+
+def pad_display(text: str, width: int) -> str:
+    text = truncate_display(text, width)
+    return text + " " * max(0, width - disp_width(text))
+
+
+def wrap_display(text: str, width: int) -> list:
+    """按显示宽度折行（保留原有换行）。"""
+    width = max(1, width)
+    lines = []
+    for raw in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        if raw == "":
+            lines.append("")
+            continue
+        cur = []
+        used = 0
+        for ch in raw:
+            w = char_width(ch)
+            if used + w > width and cur:
+                lines.append("".join(cur))
+                cur, used = [], 0
+            cur.append(ch)
+            used += w
+        lines.append("".join(cur))
+    return lines
+
+
+def ensure_vt_windows() -> bool:
+    """Windows 控制台开启 VT 转义序列。"""
+    if not IS_WINDOWS:
+        return True
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.GetStdHandle(-11)
+        mode = ctypes.c_uint32()
+        if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            kernel32.SetConsoleMode(handle, mode.value | 0x0004)
+        return True
+    except Exception:
+        return False
+
+
+def print_peer_table(console, peers):
+    if not peers:
+        console.warn("没有发现好友：请确认对方已打开传书、双方在同一网段，且防火墙放行 UDP 9695/39900。")
+        return
+    header = ["序号", "昵称", "IP 地址", "端口", "协议", "平台", "主机"]
+    rows = []
+    for i, p in enumerate(peers, 1):
+        rows.append(["%d" % i, p.label(), p.ip, str(p.port), p.proto,
+                     p.platform or "-", p.host or "-"])
+    widths = [disp_width(h) for h in header]
+    for r in rows:
+        for i, c in enumerate(r):
+            widths[i] = max(widths[i], disp_width(c))
+    line = "  ".join(pad_display(h, widths[i]) for i, h in enumerate(header))
+    console.raw(console.c(line, "bold"))
+    console.raw("  ".join("-" * w for w in widths))
+    for r in rows:
+        console.raw("  ".join(pad_display(c, widths[i]) for i, c in enumerate(r)))
+    console.raw("")
+    console.info("共 %d 位好友。用 -t/--to 加 IP、昵称或序号即可发送。" % len(peers))
+
+
+# ============================================================================
+# 11. 命令行
+# ============================================================================
+
+
+def make_console(cfg, no_color=False, sink=None):
+    return Console(color=(cfg.get("ui", {}).get("color", True) and not no_color),
+                   time_format=cfg.get("ui", {}).get("time_format", "%H:%M:%S"),
+                   sink=sink)
+
+
+def cmd_discover(cfg, args):
+    console = make_console(cfg, args.no_color)
+    node = Node(cfg, console)
+    node.start()
+    try:
+        if not node._udp:
+            console.warn("UDP 端口未能监听，可能被其他程序占用（例如本机已运行传书）。")
+        console.info("正在扫描局域网内的传书好友，等待 %.1f 秒 ..." % args.wait)
+        end = time.time() + max(0.5, args.wait)
+        while time.time() < end:
+            time.sleep(0.1)
+        peers = node.peers()
+        if args.json:
+            data = [{"name": p.name, "ip": p.ip, "port": p.port, "proto": p.proto,
+                     "platform": p.platform, "host": p.host, "key": p.key,
+                     "online": p.online} for p in peers]
+            sys.stdout.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+        else:
+            print_peer_table(console, peers)
+    finally:
+        node.stop()
+
+
+def _collect_text(args):
+    if getattr(args, "text", None):
+        return " ".join(args.text)
+    if getattr(args, "file", None):
+        with open(args.file, "r", encoding="utf-8") as f:
+            return f.read()
+    if not sys.stdin.isatty():
+        return sys.stdin.read()
+    return ""
+
+
+def cmd_send(cfg, args):
+    console = make_console(cfg, args.no_color)
+    text = _collect_text(args)
+    if not text:
+        console.error("消息内容为空。用法：chuanshu send --to 192.168.1.20 \"你好\"")
+        return 2
+    node = Node(cfg, console)
+    node.start()
+    try:
+        peer = node.send_text(args.to, text, proto=args.proto, timeout=args.timeout)
+        if not console.color:
+            console.ok("已发送给 %s（%s）" % (peer.label(), peer.proto))
+        return 0
+    except Exception as e:
+        console.error("发送失败：%s" % e)
+        return 1
+    finally:
+        node.stop()
+
+
+def cmd_sendfile(cfg, args):
+    console = make_console(cfg, args.no_color)
+    paths = []
+    for p in args.paths:
+        p = os.path.abspath(os.path.expanduser(p))
+        if not os.path.exists(p):
+            console.error("路径不存在：%s" % p)
+            return 2
+        paths.append(p)
+    node = Node(cfg, console)
+    node.start()
+    try:
+        peer = node.send_paths(args.to, paths, proto=args.proto,
+                               timeout=args.timeout if args.timeout > 0 else None)
+        console.ok("传输完成：%s → %s（%s）" %
+                   ("、".join(os.path.basename(p) for p in paths), peer.label(), peer.proto))
+        return 0
+    except Exception as e:
+        console.error("传输失败：%s" % e)
+        return 1
+    finally:
+        node.stop()
+
+
+def cmd_serve(cfg, args):
+    console = make_console(cfg, args.no_color)
+    node = Node(cfg, console)
+    node.start()
+    console.info("接收目录：%s" % node.receive_dir)
+    console.info("正在监听 UDP %d/%d、TCP %d/%d，按 Ctrl+C 退出 ..." %
+                 (node.v1_udp_port, node.v2_udp_port, node.v1_tcp_port, node.v2_tcp_port))
+    deadline = time.time() + args.duration if args.duration > 0 else 0
+    try:
+        while True:
+            time.sleep(0.5)
+            if deadline and time.time() > deadline:
+                break
+    except KeyboardInterrupt:
+        console.info("正在退出 ...")
+    finally:
+        node.stop()
+    return 0
+
+
+def cmd_info(cfg, args):
+    console = make_console(cfg, args.no_color)
+    ident = Identity.build(cfg)
+    info = {
+        "程序版本": __version__,
+        "昵称": ident.name,
+        "主机名": ident.host,
+        "平台": ident.platform,
+        "v1 签名": ident.signature_v1(),
+        "v2 标识(UUID)": ident.uuid,
+        "本机 IPv4": ", ".join(local_ipv4s()) or "未检测到",
+        "广播地址": ", ".join(broadcast_targets(cfg.get("network", {}).get("broadcast_addresses"))),
+        "v1 端口": "UDP %d / TCP %d" % (cfg["network"]["v1_udp_port"], cfg["network"]["v1_tcp_port"]),
+        "v2 端口": "UDP %d / TCP %d" % (cfg["network"]["v2_udp_port"], cfg["network"]["v2_tcp_port"]),
+        "接收目录": os.path.abspath(os.path.expanduser(
+            cfg["receive"].get("dir") or os.path.join(os.path.expanduser("~"), "ReceivedFiles"))),
+        "配置文件": args.config or default_config_path(),
+        "状态文件": state_path(),
+    }
+    if args.json:
+        sys.stdout.write(json.dumps(info, ensure_ascii=False, indent=2) + "\n")
+        return 0
+    for k, v in info.items():
+        console.raw("%s%s%s %s" % (console.c(pad_display(k, 16), "grey"), "", "", v))
+    return 0
+
+
+CHAT_HELP = """\
+可用命令：
+  /peers              列出在线好友
+  /to <序号|昵称|IP>   选择当前好友
+  /msg <文本>          发送文本（直接输入文本也可以）
+  /file <路径...>      发送文件
+  /dir <路径...>       发送文件夹
+  /proto v1|v2|auto   切换协议（默认自动）
+  /recv               显示接收目录
+  /help               显示本帮助
+  /quit               退出
+"""
+
+
+def cmd_chat(cfg, args):
+    import shlex
+    console = make_console(cfg, args.no_color)
+    node = Node(cfg, console)
+    node.start()
+    current = None
+    proto = args.proto
+    console.info("接收目录：%s" % node.receive_dir)
+    console.info("输入 /help 查看命令；Ctrl+C 退出。")
+    try:
+        while True:
+            peers = node.peers()
+            label = current.label() if current else "未选择好友"
+            try:
+                line = input(console.c("[%s] > " % label, "cyan") if console.color else "[%s] > " % label)
+            except EOFError:
+                break
+            line = line.strip()
+            if not line:
+                continue
+            if line in ("/quit", "/exit", "/q"):
+                break
+            if line in ("/help", "/h"):
+                console.raw(CHAT_HELP)
+            elif line in ("/peers", "/ls"):
+                print_peer_table(console, peers)
+            elif line.startswith("/to "):
+                target = line[4:].strip()
+                try:
+                    current = node.resolve(target, proto)
+                    console.ok("当前好友：%s（%s）" % (current.describe(), current.proto))
+                except ProtErr as e:
+                    console.error(str(e))
+            elif line.startswith("/proto "):
+                value = line[7:].strip()
+                if value in ("v1", "v2", "auto"):
+                    proto = value
+                    console.ok("协议设置为 %s" % value)
+                else:
+                    console.warn("只能是 v1 / v2 / auto")
+            elif line.startswith("/recv"):
+                console.info("接收目录：%s" % node.receive_dir)
+            elif line.startswith("/msg "):
+                if not current:
+                    console.warn("请先用 /to 选择好友")
+                    continue
+                try:
+                    node.send_text(current.ip, line[5:], proto=current.proto)
+                except Exception as e:
+                    console.error("发送失败：%s" % e)
+            elif line.startswith("/file ") or line.startswith("/dir "):
+                if not current:
+                    console.warn("请先用 /to 选择好友")
+                    continue
+                try:
+                    paths = [os.path.expanduser(p) for p in shlex.split(line[6:])]
+                    node.send_paths(current.ip, paths, proto=current.proto)
+                except Exception as e:
+                    console.error("传输失败：%s" % e)
+            elif line.startswith("/"):
+                console.warn("未知命令：%s（/help 查看帮助）" % line)
+            else:
+                if not current:
+                    console.warn("请先用 /to 选择好友，或 /peers 查看列表")
+                    continue
+                try:
+                    node.send_text(current.ip, line, proto=current.proto)
+                except Exception as e:
+                    console.error("发送失败：%s" % e)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        console.info("再见。")
+        node.stop()
+    return 0
+
+
+# ============================================================================
+# 12. 终端 UI（TUI）
+# ============================================================================
+
+import codecs
+
+
+class KeyReader(object):
+    """把终端按键转成语义化名字：UP/DOWN/ENTER/F2/CTRL_Q/普通字符 ..."""
+
+    def __init__(self):
+        self.win = IS_WINDOWS
+        if self.win:
+            import msvcrt
+            self.msvcrt = msvcrt
+            self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        else:
+            import termios
+            import tty
+            self.termios = termios
+            self.tty = tty
+            self.fd = sys.stdin.fileno()
+            self.old = termios.tcgetattr(self.fd)
+            self.buf = b""
+            self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
+
+    def enable(self):
+        if not self.win:
+            self.tty.setcbreak(self.fd)
+
+    def disable(self):
+        if not self.win:
+            try:
+                self.termios.tcsetattr(self.fd, self.termios.TCSADRAIN, self.old)
+            except Exception:
+                pass
+
+    # ---- Windows ----
+    _WIN_SPECIAL = {
+        "H": "UP", "P": "DOWN", "K": "LEFT", "M": "RIGHT",
+        "G": "HOME", "O": "END", "I": "PGUP", "Q": "PGDN",
+        "S": "DELETE", "R": "INSERT",
+        "<": "F2", "=": "F3", ";": "F5",
+    }
+
+    def _read_win(self, timeout):
+        keys = []
+        end = time.time() + timeout
+        while True:
+            got = False
+            while self.msvcrt.kbhit():
+                got = True
+                ch = self.msvcrt.getwch()
+                if ch in ("\x00", "\xe0"):
+                    if self.msvcrt.kbhit():
+                        code = self.msvcrt.getwch()
+                        name = self._WIN_SPECIAL.get(code, "")
+                        if name:
+                            keys.append(name)
+                    continue
+                keys.extend(self._map_char(ch))
+            if got:
+                break
+            if time.time() >= end:
+                break
+            time.sleep(0.008)
+        return keys
+
+    # ---- POSIX ----
+    def _read_posix(self, timeout):
+        import select
+        keys = []
+        r, _, _ = select.select([self.fd], [], [], timeout)
+        if not r:
+            return keys
+        try:
+            data = os.read(self.fd, 4096)
+        except OSError:
+            return ["EOF"]
+        if not data:
+            return ["EOF"]
+        self.buf += data
+        keys.extend(self._parse_posix())
+        return keys
+
+    _SEQ = [
+        (b"\x1b[A", "UP"), (b"\x1b[B", "DOWN"), (b"\x1b[C", "RIGHT"), (b"\x1b[D", "LEFT"),
+        (b"\x1bOA", "UP"), (b"\x1bOB", "DOWN"), (b"\x1bOC", "RIGHT"), (b"\x1bOD", "LEFT"),
+        (b"\x1b[H", "HOME"), (b"\x1b[F", "END"), (b"\x1bOH", "HOME"), (b"\x1bOF", "END"),
+        (b"\x1b[1~", "HOME"), (b"\x1b[4~", "END"), (b"\x1b[3~", "DELETE"),
+        (b"\x1b[5~", "PGUP"), (b"\x1b[6~", "PGDN"),
+        (b"\x1bOQ", "F2"), (b"\x1b[12~", "F2"),
+        (b"\x1bOR", "F3"), (b"\x1b[13~", "F3"),
+        (b"\x1b[15~", "F5"), (b"\x1b[17~", "F6"),
+        (b"\x1b[Z", "BTAB"),
+    ]
+
+    def _parse_posix(self):
+        keys = []
+        while self.buf:
+            b = self.buf
+            if b[0] == 0x1B:
+                if len(b) == 1:
+                    break
+                matched = False
+                for seq, name in self._SEQ:
+                    if b.startswith(seq):
+                        keys.append(name)
+                        self.buf = b[len(seq):]
+                        matched = True
+                        break
+                if matched:
+                    continue
+                if any(seq.startswith(b) for seq, _ in self._SEQ):
+                    break   # 可能是更长序列的前半段
+                if b[1:2] in (b"[", b"O"):
+                    # 未知 CSI/SS3 序列：跳到终止字节
+                    i = 2
+                    while i < len(b) and not (0x40 <= b[i] <= 0x7E):
+                        i += 1
+                    if i >= len(b):
+                        break
+                    keys.append("IGNORE")
+                    self.buf = b[i + 1:]
+                    continue
+                keys.append("ESC")
+                self.buf = b[1:]
+                continue
+            if b[0] < 0x20 or b[0] == 0x7F:
+                keys.extend(self._map_control(b[0]))
+                self.buf = b[1:]
+                continue
+            # 普通字符：取到下一个控制字节为止
+            i = 1
+            while i < len(b) and b[i] >= 0x20 and b[i] != 0x7F:
+                i += 1
+            chunk = b[:i]
+            self.buf = b[i:]
+            text = self.decoder.decode(chunk, final=False)
+            keys.extend(list(text))
+        return [k for k in keys if k != "IGNORE"]
+
+    def _map_control(self, code):
+        if code == 0x0D:
+            return ["ENTER"]
+        if code in (0x0A,):
+            return ["ENTER"]
+        if code in (0x08, 0x7F):
+            return ["BACKSPACE"]
+        if code == 0x09:
+            return ["TAB"]
+        if code == 0x1B:
+            return ["ESC"]
+        if 0x01 <= code <= 0x1A:
+            return ["CTRL_" + chr(ord("A") + code - 1)]
+        return []
+
+    def _map_char(self, ch):
+        if ch == "\r" or ch == "\n":
+            return ["ENTER"]
+        if ch in ("\x08", "\x7f"):
+            return ["BACKSPACE"]
+        if ch == "\t":
+            return ["TAB"]
+        if ch == "\x1b":
+            return ["ESC"]
+        if len(ch) == 1 and 0x01 <= ord(ch) <= 0x1A:
+            return ["CTRL_" + chr(ord("A") + ord(ch) - 1)]
+        return [ch]
+
+    def read(self, timeout=0.05):
+        if self.win:
+            return self._read_win(timeout)
+        return self._read_posix(timeout)
+
+
+class Tui(object):
+    """交互式终端界面：左侧好友列表，右侧聊天窗口。"""
+
+    def __init__(self, cfg, args):
+        self.cfg = cfg
+        self.events = queue.Queue()
+        self.console = make_console(cfg, args.no_color, sink=self.events.put)
+        self.node = Node(cfg, self.console)
+        self.keys = KeyReader()
+        self.peers = []
+        self.sel = 0
+        self.msgs = {}
+        self.unread = {}
+        self.input = []
+        self.cursor = 0
+        self.mode = "input"      # input / file / dir
+        self.scroll = 0
+        self.busy = ""
+        self.status = ""
+        self.quit = False
+        self.dirty = True
+        self._last_size = (0, 0)
+        self._last_draw = 0.0
+
+    # ---------------- 数据 ----------------
+
+    def refresh_peers(self):
+        old = [(p.proto, p.key) for p in self.peers]
+        self.peers = self.node.peers()
+        new = [(p.proto, p.key) for p in self.peers]
+        if old != new:
+            self.dirty = True
+        if self.sel >= len(self.peers):
+            self.sel = max(0, len(self.peers) - 1)
+
+    def current(self):
+        if 0 <= self.sel < len(self.peers):
+            return self.peers[self.sel]
+        return None
+
+    @staticmethod
+    def key_of(peer):
+        return (peer.proto, peer.key)
+
+    def append(self, key, who, text, kind="msg"):
+        item = {"t": now_str(self.console.time_format), "who": who, "text": text, "kind": kind}
+        self.msgs.setdefault(key, []).append(item)
+        if len(self.msgs[key]) > 2000:
+            del self.msgs[key][:1000]
+        self.dirty = True
+
+    # ---------------- 事件 ----------------
+
+    def drain_events(self):
+        changed = False
+        while True:
+            try:
+                ev = self.events.get_nowait()
+            except queue.Empty:
+                break
+            changed = True
+            t = ev.get("type")
+            if t in ("peer_new", "peer_bye"):
+                self.refresh_peers()
+            elif t == "msg":
+                p = ev["peer"]
+                self.append(self.key_of(p), p.label(), ev["text"])
+                cur = self.current()
+                if not cur or self.key_of(cur) != self.key_of(p):
+                    self.unread[self.key_of(p)] = self.unread.get(self.key_of(p), 0) + 1
+                else:
+                    self.scroll = 0
+            elif t == "sent":
+                p = ev["peer"]
+                self.append(self.key_of(p), "我", ev["text"])
+                self.scroll = 0
+            elif t == "file_start":
+                p = ev["peer"]
+                self.append(self.key_of(p), "", "开始接收 %s（%s）" %
+                            (ev.get("name", ""), human_size(ev.get("size", 0))), "sys")
+            elif t == "file_end":
+                p = ev["peer"]
+                self.append(self.key_of(p), "", "已接收 %s → %s" %
+                            (ev.get("name", ""), ev.get("path", "")), "sys")
+            elif t == "file_error":
+                self.append(self.key_of(ev.get("peer")), "", "接收失败：%s" %
+                            ev.get("error", ""), "err")
+            elif t == "sent_file":
+                p = ev["peer"]
+                self.append(self.key_of(p), "", "已发送 %s" % ev.get("desc", ""), "sys")
+            elif t in ("log", "warn", "error"):
+                self.status = ev.get("text", "")
+            elif t == "ui_error":
+                self.status = "错误：" + ev.get("text", "")
+        return changed
+
+    # ---------------- 绘制 ----------------
+
+    def draw(self):
+        cols, rows = shutil.get_terminal_size((80, 24))
+        cols = max(60, cols)
+        rows = max(16, rows)
+        left_w = max(20, min(30, cols // 3))
+        right_w = cols - left_w - 1
+        body_h = rows - 3
+        cur = self.current()
+
+        out = []
+
+        # 顶栏
+        title = " 传书 chuanshu %s" % __version__
+        online = sum(1 for p in self.peers if p.online)
+        right = "我: %s   在线 %d   " % (self.node.identity.name, online)
+        gap = max(1, cols - disp_width(title) - disp_width(right))
+        out.append(self.console.c(title, "bold") + " " * gap + self.console.c(right, "grey"))
+
+        # 左栏
+        left = [(" 好友 (%d)" % len(self.peers), "bold")]
+        for i, p in enumerate(self.peers):
+            mark = ">" if i == self.sel else " "
+            name = pad_display(p.label(), 9)
+            ip = pad_display(p.ip, 15)
+            line = "%s %s %s" % (mark, name, ip)
+            if self.unread.get(self.key_of(p)):
+                line = truncate_display(line, left_w - 2) + " •"
+            color = "cyan" if i == self.sel else ("grey" if not p.online else "")
+            left.append((truncate_display(line, left_w), color))
+
+        # 右栏
+        chat = []
+        if cur:
+            chat.append((" 与 %s (%s)  %s/%s" % (cur.label(), cur.ip, cur.proto,
+                                                cur.platform or "?"), "bold"))
+            for m in self.msgs.get(self.key_of(cur), []):
+                if m["kind"] == "msg":
+                    prefix = "[%s] %s: " % (m["t"], m["who"])
+                else:
+                    prefix = "[%s] * " % m["t"]
+                color = "grey" if m["kind"] == "sys" else ("red" if m["kind"] == "err" else "")
+                for i, ln in enumerate(wrap_display(prefix + m["text"], right_w - 2)):
+                    chat.append((" " + ln, color))
+        else:
+            chat.append((" 还没有选择好友。按 ↑↓ 选择，或等待对方上线。", "grey"))
+            chat.append(("", ""))
+
+        visible = body_h
+        if len(chat) > visible:
+            end = len(chat) - self.scroll
+            start = max(0, end - visible)
+            chat = chat[start:end]
+            if not chat:
+                chat = [("", "")]
+
+        for r in range(body_h):
+            cell_left, color_l = left[r] if r < len(left) else ("", "")
+            cell_right, color_r = chat[r] if r < len(chat) else ("", "")
+            left_txt = pad_display(cell_left, left_w)
+            if color_l:
+                left_txt = self.console.c(left_txt, color_l)
+            right_txt = pad_display(cell_right, right_w)
+            if color_r:
+                right_txt = self.console.c(right_txt, color_r)
+            out.append(left_txt + self.console.c("│", "grey") + right_txt)
+
+        # 输入行
+        if self.mode == "input":
+            prompt = " 输入: "
+        elif self.mode == "file":
+            prompt = " 文件: "
+        else:
+            prompt = " 目录: "
+        avail = max(10, cols - disp_width(prompt) - 1)
+        start = 0
+        while start < self.cursor and disp_width("".join(self.input[start:self.cursor])) > avail - 1:
+            start += 1
+        shown = truncate_display("".join(self.input[start:]), avail)
+        out.append(self.console.c(prompt, "yellow") + shown)
+        cursor_col = 1 + disp_width(prompt) + disp_width("".join(self.input[start:self.cursor])) + 1
+
+        # 底栏
+        hint = " ↑↓选择  Tab切换  Enter发送  F2文件  F3目录  F5刷新  Ctrl+Q退出 "
+        if self.busy:
+            hint = " %s " % self.busy
+        elif self.status:
+            hint = " %s " % self.status
+        out.append(self.console.c(truncate_display(hint, cols), "grey"))
+
+        buf = "\x1b[?25l\x1b[H"
+        for i, line in enumerate(out):
+            buf += line + "\x1b[K"
+            if i != len(out) - 1:
+                buf += "\r\n"
+        buf += "\x1b[%d;%dH\x1b[?25h" % (rows - 1, max(1, min(cols, cursor_col)))
+        sys.stdout.write(buf)
+        sys.stdout.flush()
+        self._last_size = (cols, rows)
+        self._last_draw = time.time()
+        self.dirty = False
+
+    # ---------------- 操作 ----------------
+
+    def _bg(self, label, fn, *a):
+        def worker():
+            self.busy = label
+            self.dirty = True
+            try:
+                fn(*a)
+            except Exception as e:
+                self.events.put({"type": "ui_error", "text": str(e)})
+            finally:
+                self.busy = ""
+                self.dirty = True
+        threading.Thread(target=worker, daemon=True).start()
+
+    def send_current_text(self):
+        cur = self.current()
+        text = "".join(self.input).strip()
+        self.input = []
+        self.cursor = 0
+        if not cur:
+            self.status = "请先选择好友"
+            return
+        if not text:
+            return
+        target = "%s:%d" % (cur.ip, cur.port)
+        self._bg("发送中 ...", self.node.send_text, target, text, cur.proto)
+
+    def send_current_paths(self):
+        cur = self.current()
+        raw = "".join(self.input).strip()
+        self.input = []
+        self.cursor = 0
+        if not cur or not raw:
+            self.status = "请先选择好友并输入路径"
+            return
+        import shlex
+        try:
+            paths = [os.path.abspath(os.path.expanduser(p)) for p in shlex.split(raw)]
+        except ValueError as e:
+            self.status = "路径解析失败：%s" % e
+            return
+        missing = [p for p in paths if not os.path.exists(p)]
+        if missing:
+            self.status = "路径不存在：%s" % missing[0]
+            return
+        target = "%s:%d" % (cur.ip, cur.port)
+        self._bg("传输中 ...", self.node.send_paths, target, paths, cur.proto)
+
+    def handle_key(self, key):
+        cur = self.current()
+        if key in ("CTRL_Q", "CTRL_C", "EOF"):
+            self.quit = True
+            return
+        if key == "CTRL_L":
+            sys.stdout.write("\x1b[2J")
+            self.dirty = True
+            return
+        if key == "F5":
+            self.node.send_hello()
+            self.status = "已重新广播上线包"
+            self.dirty = True
+            return
+        if key in ("F2", "F3"):
+            self.mode = "file" if key == "F2" else "dir"
+            self.input = []
+            self.cursor = 0
+            self.dirty = True
+            return
+        if key == "ESC":
+            if self.mode != "input":
+                self.mode = "input"
+            self.input = []
+            self.cursor = 0
+            self.dirty = True
+            return
+        if key in ("UP", "DOWN"):
+            if self.peers:
+                self.sel = (self.sel + (1 if key == "DOWN" else -1)) % len(self.peers)
+                self.scroll = 0
+                self.dirty = True
+            return
+        if key == "TAB":
+            if self.peers:
+                self.sel = (self.sel + 1) % len(self.peers)
+                self.scroll = 0
+                self.dirty = True
+            return
+        if key in ("PGUP", "PGDN"):
+            cols, rows = shutil.get_terminal_size((80, 24))
+            step = max(3, (rows - 3) // 2)
+            if key == "PGUP":
+                self.scroll += step
+            else:
+                self.scroll = max(0, self.scroll - step)
+            self.dirty = True
+            return
+        if key == "ENTER":
+            if self.mode == "input":
+                self.send_current_text()
+            else:
+                self.mode_saved = self.mode
+                self.send_current_paths()
+                self.mode = "input"
+            self.scroll = 0
+            self.dirty = True
+            return
+        if key == "BACKSPACE":
+            if self.cursor > 0:
+                del self.input[self.cursor - 1]
+                self.cursor -= 1
+            self.dirty = True
+            return
+        if key == "DELETE":
+            if self.cursor < len(self.input):
+                del self.input[self.cursor]
+            self.dirty = True
+            return
+        if key == "LEFT":
+            self.cursor = max(0, self.cursor - 1)
+            self.dirty = True
+            return
+        if key == "RIGHT":
+            self.cursor = min(len(self.input), self.cursor + 1)
+            self.dirty = True
+            return
+        if key == "HOME":
+            self.cursor = 0
+            self.dirty = True
+            return
+        if key == "END":
+            self.cursor = len(self.input)
+            self.dirty = True
+            return
+        if key == "CTRL_U":
+            self.input = []
+            self.cursor = 0
+            self.dirty = True
+            return
+        if key == "CTRL_W":
+            while self.cursor > 0 and self.input[self.cursor - 1] == " ":
+                del self.input[self.cursor - 1]
+                self.cursor -= 1
+            while self.cursor > 0 and self.input[self.cursor - 1] != " ":
+                del self.input[self.cursor - 1]
+                self.cursor -= 1
+            self.dirty = True
+            return
+        if len(key) == 1 and key.isprintable():
+            self.input.insert(self.cursor, key)
+            self.cursor += 1
+            self.dirty = True
+
+    # ---------------- 主循环 ----------------
+
+    def run(self):
+        self.console.sink = self.events.put
+        self.node.start()
+        self.refresh_peers()
+        self.node.send_hello()
+        self.keys.enable()
+        sys.stdout.write("\x1b[?1049h\x1b[2J")
+        try:
+            while not self.quit:
+                if self.drain_events():
+                    pass
+                self.refresh_peers()
+                for k in self.keys.read(0.05):
+                    self.handle_key(k)
+                size = shutil.get_terminal_size((80, 24))
+                if (size.columns, size.lines) != self._last_size:
+                    sys.stdout.write("\x1b[2J")
+                    self.dirty = True
+                if self.dirty or (time.time() - self._last_draw) > 1.0:
+                    self.draw()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            sys.stdout.write("\x1b[?25h\x1b[?1049l")
+            sys.stdout.flush()
+            self.keys.disable()
+            self.node.stop()
+        return 0
+
+
+def cmd_tui(cfg, args):
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        console = make_console(cfg, args.no_color)
+        console.error("TUI 需要交互式终端；请直接在终端里运行，或改用 serve / chat。")
+        return 2
+    if not ensure_vt_windows():
+        console = make_console(cfg, args.no_color)
+        console.error("当前 Windows 控制台不支持 ANSI/VT，请改用 Windows Terminal 或 chat 模式。")
+        return 2
+    return Tui(cfg, args).run()
+
+
+# ============================================================================
+# 13. 自检
+# ============================================================================
+
+
+def _wait_until(cond, timeout=5.0, interval=0.05):
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            if cond():
+                return True
+        except Exception:
+            pass
+        time.sleep(interval)
+    return False
+
+
+def _read_file(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def cmd_selftest(cfg, args):
+    console = make_console(cfg, args.no_color)
+    silent = make_console(cfg, True, sink=lambda ev: None)
+    failed = []
+
+    def check(name, fn):
+        try:
+            fn()
+            console.ok(name)
+        except Exception as e:
+            failed.append(name)
+            console.error("%s -> %s" % (name, e))
+
+    # ---------------- 单元检查 ----------------
+    def t_v1_frame():
+        frame = v1_text_frame("你好".encode("utf-8"))
+        assert frame.startswith(b"A0A1"), frame[:8]
+        assert frame.endswith(b"A0A9"), frame[-8:]
+        n = int(frame[4:13], 16)
+        assert n == len("你好".encode("utf-8")), n
+        assert frame[13:13 + n] == "你好".encode("utf-8")
+
+    def t_v1_header():
+        h = v1_file_header(1000, 20, "a.txt".encode("utf-8"))
+        assert h[:4] == b"A0A2"
+        assert int(h[4:13], 16) == 1000
+        assert int(h[13:22], 16) == 20
+        assert int(h[22:31], 16) == 5
+        assert h[31:] == b"a.txt"
+
+    def t_v2_packet():
+        body = b"x" * 100
+        pkt = v2_pack({b"uuid": "abc", b"type": "0", b"body_size": "100"}, body)
+        assert len(pkt) == V2_PACKET_SIZE, len(pkt)
+        h, b = v2_parse(pkt)
+        assert h[b"uuid"] == b"abc"
+        assert h[b"body_size"] == b"100"
+        assert b == body
+
+    def t_v2_big():
+        body = b"y" * V2_MAX_BODY
+        pkt = v2_pack({b"body_size": str(len(body))}, body)
+        assert len(pkt) == V2_PACKET_SIZE
+        h, b = v2_parse(pkt)
+        assert b == body
+        try:
+            v2_pack({b"body_size": "1"}, b"z" * V2_PACKET_SIZE)
+            raise AssertionError("超长包应当报错")
+        except ProtErr:
+            pass
+
+    def t_sanitize():
+        assert sanitize_component("a/b\\c") == "a_b_c"
+        assert sanitize_component("") == "_"
+        assert sanitize_component("a:b*c?d") in ("a_b_c_d", "a:b*c?d")
+        parts = split_rel_path("../../x/y")
+        assert parts == ["_", "_", "x", "y"], parts
+        base = os.path.join(os.sep, "tmp", "base")
+        p = safe_join(base, "../../etc/passwd")
+        expect = os.path.join(os.path.abspath(base), "_", "_", "etc", "passwd")
+        assert os.path.normcase(p) == os.path.normcase(expect), (p, expect)
+        assert safe_join(base, "") == ""
+
+    def t_display():
+        assert disp_width("中文a") == 5
+        assert truncate_display("中文abc", 5) == "中文a"
+        assert wrap_display("abcdef", 3) == ["abc", "def"]
+        assert pad_display("中文", 6) == "中文  "
+
+    def t_identity():
+        ident = Identity.build(deep_merge(DEFAULT_CONFIG, {
+            "identity": {"name": "测试", "host": "h1", "mac": "02:00:00:00:00:01",
+                         "uuid": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}}))
+        sig = ident.signature_v1()
+        parts = sig.split(" ")
+        assert len(parts) == 5 and parts[0] == APP_NAME, sig
+        hello = ident.hello_v2("192.168.1.2", 39901)
+        assert len(hello.split(" ")) == 6, hello
+
+    check("v1 文本帧编码", t_v1_frame)
+    check("v1 文件头编码", t_v1_header)
+    check("v2 数据包编解码", t_v2_packet)
+    check("v2 最大包/超长保护", t_v2_big)
+    check("文件名与路径清洗", t_sanitize)
+    check("中文宽度/折行", t_display)
+    check("身份签名格式", t_identity)
+
+    # ---------------- 端到端 ----------------
+    tmp = tempfile.mkdtemp(prefix="chuanshu_selftest_")
+    pa = Node(deep_merge(DEFAULT_CONFIG, {
+        "identity": {"name": "自检发送端", "host": "selftest-a", "platform": "Linux",
+                     "mac": "02:00:00:00:00:0a", "uuid": "aaaaaaaa-0000-0000-0000-00000000000a"},
+        "network": {"v1_udp_port": 19698, "v1_tcp_port": 19699,
+                    "v2_udp_port": 29903, "v2_tcp_port": 29904,
+                    "bind_address": "127.0.0.1", "hello_interval": 60,
+                    "peer_timeout": 600, "announce": False, "broadcast_addresses": []},
+        "receive": {"dir": os.path.join(tmp, "a")},
+        "transfer": {"packet_delay_ms": 0, "ack_timeout": 20, "connect_timeout": 5},
+    }), silent)
+    pb = Node(deep_merge(DEFAULT_CONFIG, {
+        "identity": {"name": "自检接收端", "host": "selftest-b", "platform": "Linux",
+                     "mac": "02:00:00:00:00:0b", "uuid": "bbbbbbbb-0000-0000-0000-00000000000b"},
+        "network": {"v1_udp_port": 19695, "v1_tcp_port": 19696,
+                    "v2_udp_port": 29900, "v2_tcp_port": 29901,
+                    "bind_address": "127.0.0.1", "hello_interval": 60,
+                    "peer_timeout": 600, "announce": False, "broadcast_addresses": []},
+        "receive": {"dir": os.path.join(tmp, "b")},
+        "transfer": {"packet_delay_ms": 0, "ack_timeout": 20, "connect_timeout": 5},
+    }), silent)
+    got_msgs = []
+    pb.on_event = lambda ev: got_msgs.append(ev) if ev.get("type") == "msg" else None
+
+    try:
+        pa.start()
+        pb.start()
+        pa.announce("127.0.0.1", "v1", pb.v1_udp_port)
+        pb.announce("127.0.0.1", "v2", pa.v2_udp_port)
+
+        def t_discover():
+            ok = _wait_until(lambda: any(p.proto == "v1" and p.ip == "127.0.0.1"
+                                         for p in pa.peers()), 5)
+            assert ok, "发送端未发现 v1 好友"
+            ok = _wait_until(lambda: any(p.proto == "v2" for p in pa.peers()), 5)
+            assert ok, "发送端未发现 v2 好友"
+            names = [p.name for p in pa.peers()]
+            assert "自检接收端" in names, names
+
+        check("UDP 好友发现（v1/v2）", t_discover)
+
+        v1_text = "你好，这是 v1 文本测试"
+        v2_text = "你好，这是 v2 文本测试"
+
+        def t_v1_text():
+            pa.send_text("127.0.0.1:%d" % pb.v1_tcp_port, v1_text, proto="v1", timeout=20)
+            assert _wait_until(lambda: any(m.get("text") == v1_text for m in got_msgs), 5), \
+                "接收端没收到 v1 文本"
+
+        def t_v1_file():
+            src = os.path.join(tmp, "v1.txt")
+            with open(src, "w", encoding="utf-8") as f:
+                f.write("v1 文件内容\n" * 100)
+            pa.send_paths("127.0.0.1:%d" % pb.v1_tcp_port, [src], proto="v1", timeout=30)
+            dst = os.path.join(pb.receive_dir, "v1.txt")
+            assert _wait_until(lambda: os.path.exists(dst), 5), "v1 文件未收到"
+            assert _read_file(dst) == _read_file(src), "v1 文件内容不一致"
+
+        def t_v1_dir():
+            root = os.path.join(tmp, "v1dir")
+            os.makedirs(os.path.join(root, "sub"))
+            with open(os.path.join(root, "a.txt"), "w", encoding="utf-8") as f:
+                f.write("A")
+            with open(os.path.join(root, "sub", "b.txt"), "w", encoding="utf-8") as f:
+                f.write("B" * 5000)
+            pa.send_paths("127.0.0.1:%d" % pb.v1_tcp_port, [root], proto="v1", timeout=30)
+            a2 = os.path.join(pb.receive_dir, "v1dir", "a.txt")
+            b2 = os.path.join(pb.receive_dir, "v1dir", "sub", "b.txt")
+            assert _wait_until(lambda: os.path.exists(a2) and os.path.exists(b2), 5), \
+                "v1 目录未收到"
+            assert _read_file(b2) == b"B" * 5000
+
+        def t_v2_text():
+            pa.send_text("127.0.0.1:%d" % pb.v2_tcp_port, v2_text, proto="v2", timeout=20)
+            assert _wait_until(lambda: any(m.get("text") == v2_text for m in got_msgs), 5), \
+                "接收端没收到 v2 文本"
+
+        def t_v2_file():
+            src = os.path.join(tmp, "v2.bin")
+            data = bytes(range(256)) * 800   # 约 200KB，跨多个包
+            with open(src, "wb") as f:
+                f.write(data)
+            pa.send_paths("127.0.0.1:%d" % pb.v2_tcp_port, [src], proto="v2", timeout=30)
+            dst = os.path.join(pb.receive_dir, "v2.bin")
+            assert _wait_until(lambda: os.path.exists(dst), 8), "v2 文件未收到"
+            assert _read_file(dst) == data, "v2 文件内容不一致"
+
+        def t_v2_dir():
+            root = os.path.join(tmp, "v2dir")
+            os.makedirs(os.path.join(root, "sub"))
+            with open(os.path.join(root, "x.txt"), "w", encoding="utf-8") as f:
+                f.write("X" * 3000)
+            with open(os.path.join(root, "sub", "y.txt"), "w", encoding="utf-8") as f:
+                f.write("Y" * 3000)
+            pa.send_paths("127.0.0.1:%d" % pb.v2_tcp_port, [root], proto="v2", timeout=40)
+            out = os.path.join(pb.receive_dir, "v2dir")
+            assert _wait_until(lambda: os.path.exists(os.path.join(out, "sub", "y.txt")), 10), \
+                "v2 目录未收到"
+            assert _read_file(os.path.join(out, "sub", "y.txt")) == b"Y" * 3000
+
+        check("v1 文本收发", t_v1_text)
+        check("v1 文件收发", t_v1_file)
+        check("v1 目录收发", t_v1_dir)
+        check("v2 文本收发", t_v2_text)
+        check("v2 文件收发", t_v2_file)
+        check("v2 目录收发", t_v2_dir)
+    finally:
+        try:
+            pa.stop()
+            pb.stop()
+        except Exception:
+            pass
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    console.raw("")
+    if failed:
+        console.error("自检失败 %d 项：%s" % (len(failed), "、".join(failed)))
+        return 1
+    console.ok("全部自检通过。")
+    return 0
+
+
+# ============================================================================
+# 14. 入口
+# ============================================================================
+
+
+def ensure_console_encoding():
+    try:
+        if not sys.stdout.isatty():
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+    try:
+        if not sys.stderr.isatty():
+            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+
+def ensure_event_loop_policy():
+    if IS_WINDOWS:
+        try:
+            asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+        except Exception:
+            pass
+
+
+def build_parser():
+    desc = ("麒麟传书（kylin-ipmsg）命令行客户端：与麒麟系统上的「传书」互相收发消息、文件、"
+            "文件夹，并支持局域网好友发现。")
+    p = argparse.ArgumentParser(prog="chuanshu", description=desc,
+                                formatter_class=argparse.RawDescriptionHelpFormatter,
+                                epilog="""示例:
+  chuanshu tui                       打开终端界面（推荐）
+  chuanshu discover                  扫描局域网内的好友
+  chuanshu send -t 192.168.1.20 你好   发送文本
+  chuanshu sendfile -t 张三 ./报告.pdf  发送文件或文件夹
+  chuanshu serve -d ~/Downloads/传书    常驻接收
+  chuanshu selftest                  运行自检
+""")
+    p.add_argument("-c", "--config", default="", help="配置文件路径（默认 ./config.json）")
+    p.add_argument("--proto", choices=["auto", "v1", "v2"], default="auto",
+                   help="强制协议版本（v1=传书 1.1.22~1.1.24，v2=1.1.25 及以后）")
+    p.add_argument("--no-color", action="store_true", help="关闭彩色输出")
+    p.add_argument("--peer", action="append", default=[], metavar="IP[:PORT]",
+                   help="手动指定好友地址并发送上线包（可重复，跨网段时有用）")
+    p.add_argument("-v", "--verbose", action="store_true", help="输出更多日志")
+    p.add_argument("--debug", action="store_true", help="输出调试日志")
+    p.add_argument("--version", action="version", version="chuanshu %s" % __version__)
+
+    sub = p.add_subparsers(dest="cmd")
+
+    d = sub.add_parser("discover", help="扫描局域网内的传书好友")
+    d.add_argument("-w", "--wait", type=float, default=3.0, help="扫描时长（秒）")
+    d.add_argument("--json", action="store_true", help="以 JSON 输出")
+
+    s = sub.add_parser("send", help="发送文本消息")
+    s.add_argument("-t", "--to", required=True, help="好友：IP、昵称或 discover 里的序号")
+    s.add_argument("text", nargs="*", help="消息内容（省略则从标准输入读取）")
+    s.add_argument("-f", "--file", help="从文件读取消息内容")
+    s.add_argument("--timeout", type=float, default=60)
+
+    sf = sub.add_parser("sendfile", help="发送文件或文件夹")
+    sf.add_argument("-t", "--to", required=True, help="好友：IP、昵称或序号")
+    sf.add_argument("paths", nargs="+", help="本地文件/文件夹路径")
+    sf.add_argument("--timeout", type=float, default=0, help="超时（秒），0=自动估算")
+
+    sv = sub.add_parser("serve", help="常驻接收模式（无界面）")
+    sv.add_argument("-d", "--dir", help="接收目录")
+    sv.add_argument("--duration", type=float, default=0, help="运行时长（秒），0=一直运行")
+
+    t = sub.add_parser("tui", help="终端界面（推荐）")
+    t.add_argument("-d", "--dir", help="接收目录")
+
+    c = sub.add_parser("chat", help="行式交互模式")
+    c.add_argument("-d", "--dir", help="接收目录")
+
+    i = sub.add_parser("info", help="显示本机身份、端口与目录")
+    i.add_argument("--json", action="store_true")
+
+    sub.add_parser("selftest", help="运行内置自检")
+    return p
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not getattr(args, "cmd", None):
+        args.cmd = "tui" if sys.stdout.isatty() else "discover"
+        for attr, default in (("wait", 3.0), ("json", False), ("duration", 0),
+                              ("dir", None), ("to", None), ("paths", []),
+                              ("text", []), ("file", None), ("timeout", 0)):
+            if not hasattr(args, attr):
+                setattr(args, attr, default)
+
+    ensure_console_encoding()
+    cfg = load_config(args.config)
+    if args.verbose:
+        cfg["log"]["level"] = "info"
+    if args.debug:
+        cfg["log"]["level"] = "debug"
+    if getattr(args, "dir", None):
+        cfg["receive"]["dir"] = args.dir
+    if getattr(args, "peer", None):
+        cfg["network"]["announce_peers"] = list(args.peer)
+    setup_logging(cfg.get("log", {}).get("level", "warning"),
+                  cfg.get("log", {}).get("file", ""))
+    if IS_WINDOWS:
+        ensure_vt_windows()
+    ensure_event_loop_policy()
+
+    handlers = {
+        "discover": cmd_discover,
+        "send": cmd_send,
+        "sendfile": cmd_sendfile,
+        "serve": cmd_serve,
+        "tui": cmd_tui,
+        "chat": cmd_chat,
+        "info": cmd_info,
+        "selftest": cmd_selftest,
+    }
+    fn = handlers.get(args.cmd)
+    if not fn:
+        parser.print_help()
+        return 2
+    try:
+        return fn(cfg, args)
+    except KeyboardInterrupt:
+        return 130
+    except ProtErr as e:
+        make_console(cfg, args.no_color).error(str(e))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
