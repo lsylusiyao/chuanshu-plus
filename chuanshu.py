@@ -1594,6 +1594,7 @@ class Node(object):
         self._udp = {}
         self._servers = []
         self._tasks = set()
+        self.unavailable = []      # 启动时监听失败的端口
         self.on_event = None
 
         net = self.cfg.get("network", {})
@@ -1690,45 +1691,71 @@ class Node(object):
         await self._stop_event.wait()
 
     async def _start_servers(self):
+        self.unavailable = []
         if self.v1_enabled:
             try:
                 srv = await asyncio.start_server(self._handle_v1_client, self.bind_address, self.v1_tcp_port)
                 self._servers.append(srv)
                 LOG.info("v1 TCP 监听 %s:%d", self.bind_address, self.v1_tcp_port)
             except OSError as e:
-                self.console.warn("v1 TCP 端口 %d 无法监听: %s" % (self.v1_tcp_port, e))
+                self._report_port_error("v1", "TCP", self.v1_tcp_port, e)
         if self.v2_enabled:
             try:
                 srv = await asyncio.start_server(self._handle_v2_client, self.bind_address, self.v2_tcp_port)
                 self._servers.append(srv)
                 LOG.info("v2 TCP 监听 %s:%d", self.bind_address, self.v2_tcp_port)
             except OSError as e:
-                self.console.warn("v2 TCP 端口 %d 无法监听: %s" % (self.v2_tcp_port, e))
+                self._report_port_error("v2", "TCP", self.v2_tcp_port, e)
 
         for proto, port in (("v1", self.v1_udp_port), ("v2", self.v2_udp_port)):
             if proto == "v1" and not self.v1_enabled:
                 continue
             if proto == "v2" and not self.v2_enabled:
                 continue
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            # 刻意不设 SO_REUSEADDR / SO_REUSEPORT：
+            # 若本机已有传书占着这个端口，应该让它继续独占，
+            # 而不是两个进程绑同一端口（Windows 下后绑的会抢走单播包，
+            # 反而把正在运行的传书搞成“发现不到好友”）。
             try:
-                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-                if hasattr(socket, "SO_REUSEPORT"):
-                    try:
-                        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-                    except OSError:
-                        pass
                 sock.bind((self.bind_address, port))
+            except OSError as e:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                self._report_port_error(proto, "UDP", port, e)
+                continue
+            try:
                 sock.setblocking(False)
                 transport, _ = await self.loop.create_datagram_endpoint(
                     lambda p=proto: _UdpProtocol(self, p), sock=sock)
                 self._udp[proto] = transport
                 LOG.info("%s UDP 监听 %s:%d", proto, self.bind_address, port)
             except OSError as e:
-                self.console.warn("%s UDP 端口 %d 无法监听: %s" % (proto, port, e))
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                self._report_port_error(proto, "UDP", port, e)
 
         self._tasks.add(asyncio.ensure_future(self._hello_loop()))
+
+    def _report_port_error(self, proto, kind, port, err):
+        """端口被占用时给出可操作的提示，而不是静默失败。"""
+        self.unavailable.append("%s %s %d" % (proto.upper(), kind, port))
+        text = str(err)
+        in_use = any(k in text.lower() for k in ("in use", "被占用", "address already"))
+        try:
+            in_use = in_use or getattr(err, "errno", None) in (98, 10048)
+        except Exception:
+            pass
+        hint = ""
+        if in_use:
+            hint = ("（该端口通常归传书所有：本机正在运行传书时请先退出它，"
+                    "或修改 config.json 里的端口后重试）")
+        self.console.warn("%s %s 端口 %d 监听失败：%s%s" % (proto.upper(), kind, port, err, hint))
 
     def stop(self, timeout=5.0):
         if self.loop and self._stop_event and not self.loop.is_closed():
@@ -2337,8 +2364,9 @@ def cmd_discover(cfg, args):
     node = Node(cfg, console)
     node.start()
     try:
-        if not node._udp:
-            console.warn("UDP 端口未能监听，可能被其他程序占用（例如本机已运行传书）。")
+        if node.unavailable:
+            console.warn("以下端口被占用，相关功能受限：%s" % "、".join(node.unavailable))
+            console.warn("如果本机正在运行传书，请先退出传书；或修改 config.json 里的端口。")
         console.info("正在扫描局域网内的传书好友，等待 %.1f 秒 ..." % args.wait)
         end = time.time() + max(0.5, args.wait)
         while time.time() < end:
@@ -2414,6 +2442,9 @@ def cmd_serve(cfg, args):
     console = make_console(cfg, args.no_color)
     node = Node(cfg, console)
     node.start()
+    if node.unavailable:
+        console.warn("以下端口被占用，相关功能受限：%s" % "、".join(node.unavailable))
+        console.warn("本机正在运行传书时请先退出它；或修改 config.json 里的端口。")
     console.info("接收目录：%s" % node.receive_dir)
     console.info("正在监听 UDP %d/%d、TCP %d/%d，按 Ctrl+C 退出 ..." %
                  (node.v1_udp_port, node.v2_udp_port, node.v1_tcp_port, node.v2_tcp_port))
@@ -3092,6 +3123,8 @@ class Tui(object):
         self.console.sink = self.events.put
         self.node.start()
         self.refresh_peers()
+        if self.node.unavailable:
+            self.status = "端口被占用：%s（本机传书在运行？）" % "、".join(self.node.unavailable)
         self.node.send_hello()
         self.keys.enable()
         sys.stdout.write("\x1b[?1049h\x1b[2J")
