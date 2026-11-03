@@ -2005,7 +2005,8 @@ class Node(object):
             chosen = cands[0]
 
         if proto in ("v1", "v2") and chosen.proto != proto:
-            default_port = self.v1_tcp_port if proto == "v1" else self.v2_tcp_port
+            # 对方端口用协议标准端口（本机配置的端口只影响自己监听）
+            default_port = V1_TCP_PORT if proto == "v1" else V2_TCP_PORT
             chosen = Peer(proto, chosen.key, chosen.name, chosen.host, chosen.platform,
                           chosen.ip, explicit_port or default_port, chosen.mac, chosen.uuid)
         return chosen
@@ -2105,14 +2106,16 @@ class Node(object):
         if not _valid_ipv4(peer.ip):
             raise ProtErr("无效 IP: %s" % peer.ip)
         LOG.info("探测 %s 的协议版本", peer.ip)
+        v1_port = peer.port or V1_TCP_PORT
+        v2_port = peer.port or V2_TCP_PORT
         # 先试 v1（握手可明确判定）
         try:
             reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(peer.ip, self.v1_tcp_port), min(4.0, self.cfg_connect_timeout))
+                asyncio.open_connection(peer.ip, v1_port), min(4.0, self.cfg_connect_timeout))
             probe = V1Session(self, reader, writer, peer, initiator=True)
             await probe.handshake_out()
             peer.proto = "v1"
-            peer.port = self.v1_tcp_port
+            peer.port = v1_port
             peer.key = probe.peer.key if probe.peer else ("ip:" + peer.ip)
             peer.mac = peer.key
             peer.name = probe.peer.name if probe.peer else peer.name
@@ -2128,10 +2131,10 @@ class Node(object):
         # 再试 v2
         try:
             reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(peer.ip, self.v2_tcp_port), min(4.0, self.cfg_connect_timeout))
+                asyncio.open_connection(peer.ip, v2_port), min(4.0, self.cfg_connect_timeout))
             writer.close()
             peer.proto = "v2"
-            peer.port = self.v2_tcp_port
+            peer.port = v2_port
             peer.key = "ip:" + peer.ip
             self.console.ok("检测到 %s 使用传书 v2 协议" % peer.ip)
             return peer
@@ -2823,7 +2826,7 @@ class Tui(object):
         cols, rows = shutil.get_terminal_size((80, 24))
         cols = max(60, cols)
         rows = max(16, rows)
-        left_w = max(20, min(30, cols // 3))
+        left_w = max(24, min(34, cols // 3 + 8))
         right_w = cols - left_w - 1
         body_h = rows - 3
         cur = self.current()
@@ -2839,13 +2842,15 @@ class Tui(object):
 
         # 左栏
         left = [(" 好友 (%d)" % len(self.peers), "bold")]
+        ip_w = 15
+        name_w = max(6, left_w - 3 - ip_w)
         for i, p in enumerate(self.peers):
             mark = ">" if i == self.sel else " "
-            name = pad_display(p.label(), 9)
-            ip = pad_display(p.ip, 15)
-            line = "%s %s %s" % (mark, name, ip)
+            name = pad_display(p.label(), name_w)
+            ip = pad_display(p.ip, ip_w)
+            line = " %s %s %s" % (mark, name, ip)
             if self.unread.get(self.key_of(p)):
-                line = truncate_display(line, left_w - 2) + " •"
+                line = truncate_display(line, left_w - 2) + " *"
             color = "cyan" if i == self.sel else ("grey" if not p.online else "")
             left.append((truncate_display(line, left_w), color))
 
@@ -3139,6 +3144,22 @@ def _read_file(path):
         return f.read()
 
 
+def _pick_free_ports(count, kind=socket.SOCK_STREAM):
+    """挑选若干当前空闲的端口（自检用，避免和正在运行的传书冲突）。"""
+    holders = []
+    ports = []
+    try:
+        for _ in range(count):
+            s = socket.socket(socket.AF_INET, kind)
+            s.bind(("127.0.0.1", 0))
+            ports.append(s.getsockname()[1])
+            holders.append(s)
+    finally:
+        for s in holders:
+            s.close()
+    return ports
+
+
 def cmd_selftest(cfg, args):
     console = make_console(cfg, args.no_color)
     silent = make_console(cfg, True, sink=lambda ev: None)
@@ -3228,11 +3249,15 @@ def cmd_selftest(cfg, args):
 
     # ---------------- 端到端 ----------------
     tmp = tempfile.mkdtemp(prefix="chuanshu_selftest_")
+    a_tcp = _pick_free_ports(2)
+    b_tcp = _pick_free_ports(2)
+    a_udp = _pick_free_ports(2, socket.SOCK_DGRAM)
+    b_udp = _pick_free_ports(2, socket.SOCK_DGRAM)
     pa = Node(deep_merge(DEFAULT_CONFIG, {
         "identity": {"name": "自检发送端", "host": "selftest-a", "platform": "Linux",
                      "mac": "02:00:00:00:00:0a", "uuid": "aaaaaaaa-0000-0000-0000-00000000000a"},
-        "network": {"v1_udp_port": 19698, "v1_tcp_port": 19699,
-                    "v2_udp_port": 29903, "v2_tcp_port": 29904,
+        "network": {"v1_udp_port": a_udp[0], "v1_tcp_port": a_tcp[0],
+                    "v2_udp_port": a_udp[1], "v2_tcp_port": a_tcp[1],
                     "bind_address": "127.0.0.1", "hello_interval": 60,
                     "peer_timeout": 600, "announce": False, "broadcast_addresses": []},
         "receive": {"dir": os.path.join(tmp, "a")},
@@ -3241,8 +3266,8 @@ def cmd_selftest(cfg, args):
     pb = Node(deep_merge(DEFAULT_CONFIG, {
         "identity": {"name": "自检接收端", "host": "selftest-b", "platform": "Linux",
                      "mac": "02:00:00:00:00:0b", "uuid": "bbbbbbbb-0000-0000-0000-00000000000b"},
-        "network": {"v1_udp_port": 19695, "v1_tcp_port": 19696,
-                    "v2_udp_port": 29900, "v2_tcp_port": 29901,
+        "network": {"v1_udp_port": b_udp[0], "v1_tcp_port": b_tcp[0],
+                    "v2_udp_port": b_udp[1], "v2_tcp_port": b_tcp[1],
                     "bind_address": "127.0.0.1", "hello_interval": 60,
                     "peer_timeout": 600, "announce": False, "broadcast_addresses": []},
         "receive": {"dir": os.path.join(tmp, "b")},
