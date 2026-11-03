@@ -2575,8 +2575,15 @@ class KeyReader(object):
             self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
 
     def enable(self):
-        if not self.win:
-            self.tty.setcbreak(self.fd)
+        if self.win:
+            return
+        # 不能用 tty.setcbreak：它会保留 IXON，导致 Ctrl+Q/Ctrl+S 被终端当流控吃掉
+        attrs = self.termios.tcgetattr(self.fd)
+        attrs[0] &= ~(self.termios.IXON | self.termios.IXOFF)     # iflag
+        attrs[3] &= ~(self.termios.ICANON | self.termios.ECHO)    # lflag
+        attrs[6][self.termios.VMIN] = 1
+        attrs[6][self.termios.VTIME] = 0
+        self.termios.tcsetattr(self.fd, self.termios.TCSADRAIN, attrs)
 
     def disable(self):
         if not self.win:
@@ -2590,7 +2597,7 @@ class KeyReader(object):
         "H": "UP", "P": "DOWN", "K": "LEFT", "M": "RIGHT",
         "G": "HOME", "O": "END", "I": "PGUP", "Q": "PGDN",
         "S": "DELETE", "R": "INSERT",
-        "<": "F2", "=": "F3", ";": "F5",
+        "<": "F2", "=": "F3", ";": "F5", "D": "F10",
     }
 
     def _read_win(self, timeout):
@@ -2642,6 +2649,7 @@ class KeyReader(object):
         (b"\x1bOQ", "F2"), (b"\x1b[12~", "F2"),
         (b"\x1bOR", "F3"), (b"\x1b[13~", "F3"),
         (b"\x1b[15~", "F5"), (b"\x1b[17~", "F6"),
+        (b"\x1b[21~", "F10"),
         (b"\x1b[Z", "BTAB"),
     ]
 
@@ -2906,7 +2914,7 @@ class Tui(object):
         cursor_col = 1 + disp_width(prompt) + disp_width("".join(self.input[start:self.cursor])) + 1
 
         # 底栏
-        hint = " ↑↓选择  Tab切换  Enter发送  F2文件  F3目录  F5刷新  Ctrl+Q退出 "
+        hint = " ↑↓选择  Tab切换  Enter发送  F2文件  F3目录  F5刷新  Ctrl+X退出 "
         if self.busy:
             hint = " %s " % self.busy
         elif self.status:
@@ -2976,7 +2984,7 @@ class Tui(object):
 
     def handle_key(self, key):
         cur = self.current()
-        if key in ("CTRL_Q", "CTRL_C", "EOF"):
+        if key in ("CTRL_Q", "CTRL_X", "CTRL_C", "EOF", "F10"):
             self.quit = True
             return
         if key == "CTRL_L":
