@@ -2996,6 +2996,122 @@ class KeyReader(object):
         return self._read_posix(timeout)
 
 
+class FilePicker(object):
+    """终端内置的文件选择器：不依赖任何 GUI，SSH 里也能用。
+
+        ↑↓/PgUp/PgDn   移动
+        Enter          进入目录 / 发送当前文件
+        Space          标记（可标记多个文件，也可以直接标记整个文件夹）
+        F9             发送已标记的项
+        Backspace      上一级
+        Esc            取消
+    """
+
+    def __init__(self, start_dir):
+        start = os.path.abspath(os.path.expanduser(start_dir or os.getcwd()))
+        if not os.path.isdir(start):
+            start = os.path.expanduser("~")
+        self.path = start
+        self.sel = 0
+        self.scroll = 0
+        self.marked = []
+        self.entries = []
+        self.error = ""
+        self.reload()
+
+    def reload(self, keep_name=""):
+        items = []
+        parent = os.path.dirname(self.path)
+        if parent and parent != self.path:
+            items.append(("..", parent, "up"))
+        dirs, files = [], []
+        try:
+            names = os.listdir(self.path)
+        except OSError as e:
+            names = []
+            self.error = str(e)
+        else:
+            self.error = ""
+        for n in names:
+            if n.startswith("."):
+                continue
+            full = os.path.join(self.path, n)
+            try:
+                isdir = os.path.isdir(full)
+            except OSError:
+                continue
+            dirs.append((n + "/", full, "dir")) if isdir else \
+                files.append((n, full, "file"))
+        dirs.sort(key=lambda x: x[0].lower())
+        files.sort(key=lambda x: x[0].lower())
+        items.extend(dirs)
+        items.extend(files)
+        self.entries = items
+        self.sel = 0
+        if keep_name:
+            for i, it in enumerate(items):
+                if it[0] == keep_name:
+                    self.sel = i
+                    break
+        self.sel = max(0, min(self.sel, max(0, len(items) - 1)))
+        self.scroll = 0
+
+    def current(self):
+        if 0 <= self.sel < len(self.entries):
+            return self.entries[self.sel]
+        return None
+
+    def _enter_dir(self, path):
+        self.path = path
+        self.reload()
+
+    def handle(self, key):
+        entries = self.entries
+        if key == "UP":
+            self.sel = max(0, self.sel - 1)
+        elif key == "DOWN":
+            self.sel = min(max(0, len(entries) - 1), self.sel + 1)
+        elif key == "PGUP":
+            self.sel = max(0, self.sel - 10)
+        elif key == "PGDN":
+            self.sel = min(max(0, len(entries) - 1), self.sel + 10)
+        elif key == "BACKSPACE":
+            parent = os.path.dirname(self.path)
+            if parent and parent != self.path:
+                child = os.path.basename(self.path) + "/"
+                self.path = parent
+                self.reload(keep_name=child)
+        elif key == "ENTER":
+            cur = self.current()
+            if not cur:
+                return None
+            name, full, kind = cur
+            if kind in ("up", "dir"):
+                self._enter_dir(full)
+                return None
+            targets = [full]
+            for p in self.marked:
+                if p not in targets:
+                    targets.append(p)
+            return ("send", targets)
+        elif key == " ":
+            cur = self.current()
+            if cur and cur[2] != "up":
+                if cur[1] in self.marked:
+                    self.marked.remove(cur[1])
+                else:
+                    self.marked.append(cur[1])
+        elif key == "F9":
+            if self.marked:
+                return ("send", list(self.marked))
+            cur = self.current()
+            if cur and cur[2] == "file":
+                return ("send", [cur[1]])
+        elif key == "ESC":
+            return ("close", None)
+        return None
+
+
 class Tui(object):
     """交互式终端界面：左侧好友列表，右侧聊天窗口。"""
 
@@ -3011,7 +3127,8 @@ class Tui(object):
         self.unread = {}
         self.input = []
         self.cursor = 0
-        self.mode = "input"      # input / file / dir
+        self.picker = None
+        self._last_picker_dir = os.getcwd()
         self.scroll = 0
         self.busy = ""
         self.status = ""
@@ -3127,29 +3244,32 @@ class Tui(object):
             left.append((truncate_display(line, left_w), color))
 
         # 右栏
-        chat = []
-        if cur:
-            chat.append((" 与 %s (%s)  %s/%s" % (cur.label(), cur.ip, cur.proto,
-                                                cur.platform or "?"), "bold"))
-            for m in self.msgs.get(self.key_of(cur), []):
-                if m["kind"] == "msg":
-                    prefix = "[%s] %s: " % (m["t"], m["who"])
-                else:
-                    prefix = "[%s] * " % m["t"]
-                color = "grey" if m["kind"] == "sys" else ("red" if m["kind"] == "err" else "")
-                for i, ln in enumerate(wrap_display(prefix + m["text"], right_w - 2)):
-                    chat.append((" " + ln, color))
+        if self.picker is not None:
+            chat = self._picker_lines(right_w - 2, body_h)
         else:
-            chat.append((" 还没有选择好友。按 ↑↓ 选择，或等待对方上线。", "grey"))
-            chat.append(("", ""))
+            chat = []
+            if cur:
+                chat.append((" 与 %s (%s)  %s/%s" % (cur.label(), cur.ip, cur.proto,
+                                                    cur.platform or "?"), "bold"))
+                for m in self.msgs.get(self.key_of(cur), []):
+                    if m["kind"] == "msg":
+                        prefix = "[%s] %s: " % (m["t"], m["who"])
+                    else:
+                        prefix = "[%s] * " % m["t"]
+                    color = "grey" if m["kind"] == "sys" else ("red" if m["kind"] == "err" else "")
+                    for i, ln in enumerate(wrap_display(prefix + m["text"], right_w - 2)):
+                        chat.append((" " + ln, color))
+            else:
+                chat.append((" 还没有选择好友。按 ↑↓ 选择，或等待对方上线。", "grey"))
+                chat.append(("", ""))
 
-        visible = body_h
-        if len(chat) > visible:
-            end = len(chat) - self.scroll
-            start = max(0, end - visible)
-            chat = chat[start:end]
-            if not chat:
-                chat = [("", "")]
+            visible = body_h
+            if len(chat) > visible:
+                end = len(chat) - self.scroll
+                start = max(0, end - visible)
+                chat = chat[start:end]
+                if not chat:
+                    chat = [("", "")]
 
         for r in range(body_h):
             cell_left, color_l = left[r] if r < len(left) else ("", "")
@@ -3163,12 +3283,7 @@ class Tui(object):
             out.append(left_txt + self.console.c("│", "grey") + right_txt)
 
         # 输入行
-        if self.mode == "input":
-            prompt = " 发送文件: " if "".join(self.input[:1]) == "@" else " 输入: "
-        elif self.mode == "file":
-            prompt = " 文件: "
-        else:
-            prompt = " 目录: "
+        prompt = " 发送文件: " if "".join(self.input[:1]) == "@" else " 输入: "
         avail = max(10, cols - disp_width(prompt) - 1)
         start = 0
         while start < self.cursor and disp_width("".join(self.input[start:self.cursor])) > avail - 1:
@@ -3178,7 +3293,10 @@ class Tui(object):
         cursor_col = 1 + disp_width(prompt) + disp_width("".join(self.input[start:self.cursor])) + 1
 
         # 底栏
-        hint = " ↑↓选人  Tab切换  Enter发送  @路径发文件  F2/F3  F5刷新  Ctrl+X退出 "
+        if self.picker is not None:
+            hint = " ↑↓选择  Enter进入/发送  Space标记  F9发送标记  Backspace上级  Esc取消 "
+        else:
+            hint = " ↑↓选人  Tab切换  Enter发送  @路径  F2选择文件  F5刷新  Ctrl+X退出 "
         if self.busy:
             hint = " %s " % self.busy
         elif self.status:
@@ -3196,6 +3314,63 @@ class Tui(object):
         self._last_size = (cols, rows)
         self._last_draw = time.time()
         self.dirty = False
+
+    # ---------------- 文件选择器 ----------------
+
+    def open_picker(self):
+        self.picker = FilePicker(self._last_picker_dir)
+        self.dirty = True
+
+    def _picker_key(self, key):
+        res = self.picker.handle(key)
+        self.dirty = True
+        if res is None:
+            return
+        action, payload = res
+        self._last_picker_dir = self.picker.path
+        if action == "close":
+            self.picker = None
+            return
+        if action == "send":
+            self.picker = None
+            cur = self.current()
+            if not cur:
+                self.status = "请先选择好友"
+                return
+            target = "%s:%d" % (cur.ip, cur.port)
+            self._bg("传输中 ...", self.node.send_paths, target, list(payload), cur.proto)
+
+    def _picker_lines(self, width, height):
+        p = self.picker
+        lines = [(" 选择要发送的文件/文件夹   已标记 %d" % len(p.marked), "bold"),
+                 (" " + p.path, "grey")]
+        if p.error:
+            lines.append((" 无法读取: " + p.error, "red"))
+        body = height - len(lines)
+        if body > 0:
+            if p.sel < p.scroll:
+                p.scroll = p.sel
+            elif p.sel >= p.scroll + body:
+                p.scroll = p.sel - body + 1
+            p.scroll = max(0, p.scroll)
+            for i in range(p.scroll, min(len(p.entries), p.scroll + body)):
+                name, full, kind = p.entries[i]
+                mark = "*" if full in p.marked else " "
+                pointer = ">" if i == p.sel else " "
+                if kind == "up":
+                    label = "..  上一级"
+                elif kind == "dir":
+                    label = name
+                else:
+                    try:
+                        label = pad_display(name, max(8, width - 18)) + human_size(os.path.getsize(full))
+                    except OSError:
+                        label = name
+                color = "cyan" if i == p.sel else ("yellow" if full in p.marked else "")
+                lines.append((truncate_display(" %s %s %s" % (pointer, mark, label), width), color))
+        while len(lines) < height:
+            lines.append(("", ""))
+        return lines[:height]
 
     # ---------------- 操作 ----------------
 
@@ -3245,22 +3420,6 @@ class Tui(object):
         target = "%s:%d" % (cur.ip, cur.port)
         self._bg("传输中 ...", self.node.send_paths, target, paths, cur.proto)
 
-    def send_current_paths(self):
-        cur = self.current()
-        raw = "".join(self.input).strip()
-        self.input = []
-        self.cursor = 0
-        if not cur or not raw:
-            self.status = "请先选择好友并输入路径"
-            return
-        paths = [os.path.abspath(os.path.expanduser(p)) for p in split_paths_arg(raw)]
-        missing = [p for p in paths if not os.path.exists(p)]
-        if missing:
-            self.status = "路径不存在：%s" % missing[0]
-            return
-        target = "%s:%d" % (cur.ip, cur.port)
-        self._bg("传输中 ...", self.node.send_paths, target, paths, cur.proto)
-
     def handle_key(self, key):
         cur = self.current()
         if key in ("CTRL_Q", "CTRL_X", "CTRL_C", "EOF", "F10"):
@@ -3273,20 +3432,18 @@ class Tui(object):
             sys.stdout.write("\x1b[2J")
             self.dirty = True
             return
+        if self.picker is not None:
+            self._picker_key(key)
+            return
         if key == "F5":
             self.node.send_hello()
             self.status = "已重新广播上线包"
             self.dirty = True
             return
         if key in ("F2", "F3"):
-            self.mode = "file" if key == "F2" else "dir"
-            self.input = []
-            self.cursor = 0
-            self.dirty = True
+            self.open_picker()
             return
         if key == "ESC":
-            if self.mode != "input":
-                self.mode = "input"
             self.input = []
             self.cursor = 0
             self.dirty = True
@@ -3313,12 +3470,7 @@ class Tui(object):
             self.dirty = True
             return
         if key == "ENTER":
-            if self.mode == "input":
-                self.send_current_text()
-            else:
-                self.mode_saved = self.mode
-                self.send_current_paths()
-                self.mode = "input"
+            self.send_current_text()
             self.scroll = 0
             self.dirty = True
             return
