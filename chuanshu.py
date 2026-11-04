@@ -331,6 +331,27 @@ def quote_path_arg(path: str) -> str:
     return path
 
 
+def list_drives() -> list:
+    """当前可用的盘符列表，如 ["C:\\\\", "D:\\\\"]（仅 Windows 有意义）。"""
+    if not IS_WINDOWS:
+        return []
+    try:
+        fn = getattr(os, "listdrives", None)     # Python 3.12+
+        if fn is not None:
+            return list(fn())
+    except Exception as e:
+        LOG.debug("os.listdrives 失败: %s", e)
+    out = []
+    for code in range(ord("A"), ord("Z") + 1):
+        root = "%s:\\" % chr(code)
+        try:
+            if os.path.exists(root):
+                out.append(root)
+        except OSError:
+            continue
+    return out
+
+
 def ensure_dir(path: str) -> bool:
     try:
         if not os.path.isdir(path):
@@ -3677,15 +3698,21 @@ class FilePicker(object):
         Enter          进入目录 / 发送当前文件
         Space          标记（可标记多个文件，也可以直接标记整个文件夹）
         F9             发送已标记的项
-        Backspace      上一级
+        Backspace      上一级（Windows 盘符根目录再按一次 = 回到「此电脑」选盘）
         Esc            取消
+
+    Windows 上多了一个「此电脑」层级：在 `D:\\` 这种盘符根目录时，
+    列表第一项是 `..  此电脑`，进去就是盘符列表，可以换到别的磁盘。
     """
+
+    DRIVES = "::drives"      # 特殊 path：显示盘符列表（此电脑）
 
     def __init__(self, start_dir):
         start = os.path.abspath(os.path.expanduser(start_dir or os.getcwd()))
         if not os.path.isdir(start):
             start = os.path.expanduser("~")
         self.path = start
+        self.drives_mode = False
         self.sel = 0
         self.scroll = 0
         self.marked = []
@@ -3695,9 +3722,22 @@ class FilePicker(object):
 
     def reload(self, keep_name=""):
         items = []
+        if self.drives_mode:
+            self.error = ""
+            for root in list_drives():
+                items.append((root, root, "drive"))
+            if not items:
+                self.error = "没有找到可用的磁盘"
+            self.entries = items
+            self.sel = 0
+            self.scroll = 0
+            return
         parent = os.path.dirname(self.path)
         if parent and parent != self.path:
             items.append(("..", parent, "up"))
+        elif IS_WINDOWS:
+            # 盘符根目录：再上一级就是「此电脑」，可以换盘
+            items.append(("..  此电脑", self.DRIVES, "up"))
         dirs, files = [], []
         try:
             names = os.listdir(self.path)
@@ -3735,9 +3775,29 @@ class FilePicker(object):
             return self.entries[self.sel]
         return None
 
+    def title(self) -> str:
+        return "此电脑（选择磁盘）" if self.drives_mode else self.path
+
     def _enter_dir(self, path):
+        if path == self.DRIVES:
+            self.drives_mode = True
+            self.reload()
+            return
+        self.drives_mode = False
         self.path = path
         self.reload()
+
+    def _go_up(self):
+        if self.drives_mode:
+            return
+        parent = os.path.dirname(self.path)
+        if parent and parent != self.path:
+            child = os.path.basename(self.path) + "/"
+            anchor = ".." if child == "/" else child
+            self.path = parent
+            self.reload(keep_name=anchor)
+        elif IS_WINDOWS:
+            self._enter_dir(self.DRIVES)
 
     def handle(self, key):
         entries = self.entries
@@ -3750,17 +3810,13 @@ class FilePicker(object):
         elif key == "PGDN":
             self.sel = min(max(0, len(entries) - 1), self.sel + 10)
         elif key == "BACKSPACE":
-            parent = os.path.dirname(self.path)
-            if parent and parent != self.path:
-                child = os.path.basename(self.path) + "/"
-                self.path = parent
-                self.reload(keep_name=child)
+            self._go_up()
         elif key == "ENTER":
             cur = self.current()
             if not cur:
                 return None
             name, full, kind = cur
-            if kind in ("up", "dir"):
+            if kind in ("up", "dir", "drive"):
                 self._enter_dir(full)
                 return None
             targets = [full]
@@ -3770,7 +3826,7 @@ class FilePicker(object):
             return ("send", targets)
         elif key == " ":
             cur = self.current()
-            if cur and cur[2] != "up":
+            if cur and cur[2] in ("file", "dir"):
                 if cur[1] in self.marked:
                     self.marked.remove(cur[1])
                 else:
@@ -4097,7 +4153,7 @@ class Tui(object):
 
         # 底栏
         if self.picker is not None:
-            hint = " ↑↓选择  Enter进入/发送  Space标记  F9发送标记  Backspace上级  Esc取消 "
+            hint = " ↑↓选择  Enter进入/发送  Space标记  F9发送标记  Backspace上级(盘符根→此电脑)  Esc取消 "
         else:
             hint = " ↑↓选人  Tab切换  Enter发送  @路径/拖入文件自动@  F2选择文件  F5刷新  Ctrl+X退出 "
         if self.busy:
@@ -4127,6 +4183,8 @@ class Tui(object):
     def _picker_key(self, key):
         res = self.picker.handle(key)
         self.dirty = True
+        if not self.picker.drives_mode:
+            self._last_picker_dir = self.picker.path   # 下次 F2 从这儿开始
         if res is None:
             return
         action, payload = res
@@ -4146,7 +4204,7 @@ class Tui(object):
     def _picker_lines(self, width, height):
         p = self.picker
         lines = [(" 选择要发送的文件/文件夹   已标记 %d" % len(p.marked), "bold"),
-                 (" " + p.path, "grey")]
+                 (" " + p.title(), "grey")]
         if p.error:
             lines.append((" 无法读取: " + p.error, "red"))
         body = height - len(lines)
@@ -4160,9 +4218,7 @@ class Tui(object):
                 name, full, kind = p.entries[i]
                 mark = "*" if full in p.marked else " "
                 pointer = ">" if i == p.sel else " "
-                if kind == "up":
-                    label = "..  上一级"
-                elif kind == "dir":
+                if kind in ("up", "dir", "drive"):
                     label = name
                 else:
                     try:
@@ -4678,6 +4734,34 @@ def cmd_selftest(cfg, args):
         finally:
             shutil.rmtree(d, ignore_errors=True)
 
+    def t_picker_drives():
+        d = tempfile.mkdtemp(prefix="chuanshu_pick_")
+        try:
+            deep = os.path.join(d, "a", "b")
+            os.makedirs(deep)
+            p = FilePicker(deep)
+            for _ in range(30):
+                if p.drives_mode:
+                    break
+                p.handle("BACKSPACE")
+            if IS_WINDOWS:
+                assert p.drives_mode, "盘符根目录应能回到「此电脑」"
+                assert p.entries and p.entries[0][2] == "drive", p.entries
+                assert list_drives(), "应能列出盘符"
+                p.handle(" ")
+                assert p.marked == [], "盘符不应被标记"
+                drv = os.path.splitdrive(deep)[0] + "\\"
+                idx = [i for i, e in enumerate(p.entries)
+                       if e[1].upper() == drv.upper()][0]
+                p.sel = idx
+                p.handle("ENTER")
+                assert not p.drives_mode and p.path.upper() == drv.upper(), p.path
+                assert p.entries[0][1] == FilePicker.DRIVES, p.entries[0]
+            else:
+                assert not p.drives_mode and p.path == os.sep, p.path
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
     check("v1 文本帧编码", t_v1_frame)
     check("v1 文件头编码", t_v1_header)
     check("v2 数据包编解码", t_v2_packet)
@@ -4687,6 +4771,7 @@ def cmd_selftest(cfg, args):
     check("身份签名格式", t_identity)
     check("两代协议好友合并（v2 优先）", t_merge)
     check("拖入路径自动加 @（多文件）", t_input_paths)
+    check("文件选择器：盘符根 → 此电脑 → 换盘", t_picker_drives)
 
     # ---------------- 端到端 ----------------
     tmp = tempfile.mkdtemp(prefix="chuanshu_selftest_")
