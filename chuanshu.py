@@ -270,6 +270,38 @@ def unique_path(path: str) -> str:
         i += 1
 
 
+def split_paths_arg(text: str) -> list:
+    """解析「@路径」后面的内容：支持引号，也允许整段就是一个带空格的路径。"""
+    text = (text or "").strip()
+    if not text:
+        return []
+    if os.path.exists(os.path.expanduser(text)):
+        return [text]
+    stripped = text.strip('"').strip("'")
+    if stripped != text and os.path.exists(os.path.expanduser(stripped)):
+        return [stripped]
+    parts = []
+    buf = []
+    quote = None
+    for ch in text:
+        if quote:
+            if ch == quote:
+                quote = None
+            else:
+                buf.append(ch)
+        elif ch in "\"'":
+            quote = ch
+        elif ch.isspace():
+            if buf:
+                parts.append("".join(buf))
+                buf = []
+        else:
+            buf.append(ch)
+    if buf:
+        parts.append("".join(buf))
+    return parts
+
+
 def ensure_dir(path: str) -> bool:
     try:
         if not os.path.isdir(path):
@@ -2503,7 +2535,6 @@ CHAT_HELP = """\
 
 
 def cmd_chat(cfg, args):
-    import shlex
     console = make_console(cfg, args.no_color)
     node = Node(cfg, console)
     node.start()
@@ -2557,7 +2588,7 @@ def cmd_chat(cfg, args):
                     console.warn("请先用 /to 选择好友")
                     continue
                 try:
-                    paths = [os.path.expanduser(p) for p in shlex.split(line[6:])]
+                    paths = [os.path.expanduser(p) for p in split_paths_arg(line[6:])]
                     node.send_paths(current.ip, paths, proto=current.proto)
                 except Exception as e:
                     console.error("传输失败：%s" % e)
@@ -2586,14 +2617,204 @@ def cmd_chat(cfg, args):
 import codecs
 
 
+class _WinConsoleInput(object):
+    """Windows 控制台按键读取（ReadConsoleInputW）。
+
+    相比 msvcrt.getwch()：
+      * 特殊键是独立的虚拟键码，不会丢前缀把 '<' / 'H' 打进输入框；
+      * 字符是 UTF-16，中文输入法上屏的文字原样拿到，不经过代码页转换；
+      * 不存在 kbhit() 的竞态，不会漏键。
+    """
+
+    KEY_EVENT = 0x0001
+    WINDOW_BUFFER_SIZE_EVENT = 0x0004
+
+    ENABLE_PROCESSED_INPUT = 0x0001
+    ENABLE_LINE_INPUT = 0x0002
+    ENABLE_ECHO_INPUT = 0x0004
+    ENABLE_WINDOW_INPUT = 0x0008
+    ENABLE_QUICK_EDIT_MODE = 0x0040
+    ENABLE_EXTENDED_FLAGS = 0x0080
+
+    LEFT_CTRL_PRESSED = 0x0008
+    RIGHT_CTRL_PRESSED = 0x0004
+
+    VK_NAMES = {
+        0x26: "UP", 0x28: "DOWN", 0x25: "LEFT", 0x27: "RIGHT",
+        0x24: "HOME", 0x23: "END", 0x21: "PGUP", 0x22: "PGDN",
+        0x2D: "INSERT", 0x2E: "DELETE",
+        0x70: "F1", 0x71: "F2", 0x72: "F3", 0x73: "F4", 0x74: "F5",
+        0x75: "F6", 0x76: "F7", 0x77: "F8", 0x78: "F9", 0x79: "F10",
+        0x7A: "F11", 0x7B: "F12",
+    }
+
+    def __init__(self):
+        import ctypes
+        from ctypes import wintypes
+
+        self.ctypes = ctypes
+        self.wintypes = wintypes
+        self.k32 = ctypes.windll.kernel32
+
+        class KEY_EVENT_RECORD(ctypes.Structure):
+            _fields_ = [
+                ("bKeyDown", wintypes.BOOL),
+                ("wRepeatCount", wintypes.WORD),
+                ("wVirtualKeyCode", wintypes.WORD),
+                ("wVirtualScanCode", wintypes.WORD),
+                ("uChar", wintypes.WCHAR),
+                ("dwControlKeyState", wintypes.DWORD),
+            ]
+
+        class _Event(ctypes.Union):
+            _fields_ = [("KeyEvent", KEY_EVENT_RECORD),
+                        ("_pad", ctypes.c_byte * 16)]
+
+        class INPUT_RECORD(ctypes.Structure):
+            _fields_ = [("EventType", wintypes.WORD), ("Event", _Event)]
+
+        self.KEY_EVENT_RECORD = KEY_EVENT_RECORD
+        self.INPUT_RECORD = INPUT_RECORD
+
+        # 64 位下必须声明 argtypes/restype，否则 HANDLE 会被截断成 32 位
+        self.k32.GetStdHandle.restype = wintypes.HANDLE
+        self.k32.GetStdHandle.argtypes = [wintypes.DWORD]
+        self.k32.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        self.k32.GetConsoleMode.restype = wintypes.BOOL
+        self.k32.SetConsoleMode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        self.k32.SetConsoleMode.restype = wintypes.BOOL
+        self.k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        self.k32.WaitForSingleObject.restype = wintypes.DWORD
+        self.k32.ReadConsoleInputW.argtypes = [
+            wintypes.HANDLE, ctypes.POINTER(INPUT_RECORD),
+            wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+        self.k32.ReadConsoleInputW.restype = wintypes.BOOL
+        self.k32.CreateFileW.restype = wintypes.HANDLE
+        self.k32.CreateFileW.argtypes = [
+            wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+            wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+
+        self.old_mode = wintypes.DWORD(0)
+        self.handle = self.k32.GetStdHandle(-10)   # STD_INPUT_HANDLE
+        self.available = self._probe(self.handle)
+
+        if not self.available:
+            # stdin 被重定向（管道/文件）时，直接打开控制台输入设备
+            conin = self._open_console_input()
+            if conin is not None:
+                self.handle = conin
+                self.available = self._probe(self.handle)
+
+    def _probe(self, handle):
+        try:
+            return bool(self.k32.GetConsoleMode(handle,
+                                                self.ctypes.byref(self.old_mode)))
+        except Exception:
+            return False
+
+    def _open_console_input(self):
+        invalid = self.ctypes.c_void_p(-1).value
+        try:
+            h = self.k32.CreateFileW("CONIN$", 0x80000000 | 0x40000000, 3,
+                                     None, 3, 0, None)
+        except Exception:
+            return None
+        if not h or h == invalid:
+            return None
+        return h
+
+    def enable(self):
+        if not self.available:
+            return False
+        mode = self.old_mode.value
+        mode &= ~(self.ENABLE_LINE_INPUT | self.ENABLE_ECHO_INPUT |
+                  self.ENABLE_PROCESSED_INPUT | self.ENABLE_QUICK_EDIT_MODE)
+        mode |= self.ENABLE_WINDOW_INPUT | self.ENABLE_EXTENDED_FLAGS
+        return bool(self.k32.SetConsoleMode(self.handle, mode))
+
+    def disable(self):
+        if not self.available:
+            return
+        try:
+            self.k32.SetConsoleMode(self.handle, self.old_mode.value)
+        except Exception:
+            pass
+
+    def _read_records(self):
+        n = self.wintypes.DWORD(0)
+        arr = (self.INPUT_RECORD * 64)()
+        ok = self.k32.ReadConsoleInputW(self.handle, arr, 64,
+                                        self.ctypes.byref(n))
+        if not ok:
+            return []
+        return [arr[i] for i in range(n.value)]
+
+    def read(self, timeout=0.05):
+        keys = []
+        ms = max(0, int(timeout * 1000))
+        if self.k32.WaitForSingleObject(self.handle, ms) != 0:
+            return keys
+        for rec in self._read_records():
+            if rec.EventType == self.WINDOW_BUFFER_SIZE_EVENT:
+                keys.append("RESIZE")
+                continue
+            if rec.EventType != self.KEY_EVENT:
+                continue
+            ev = rec.Event.KeyEvent
+            if not ev.bKeyDown:
+                continue
+            mapped = self._map_key(ev)
+            repeat = max(1, int(ev.wRepeatCount or 1))
+            if len(mapped) == 1 and len(mapped[0]) == 1 and repeat > 1:
+                # 按住不放或粘贴时，同一个字符可能带重复次数
+                keys.extend(mapped * repeat)
+            else:
+                keys.extend(mapped)
+        return keys
+
+    def _map_key(self, ev):
+        ch = ev.uChar or ""
+        if ch == "\x00":
+            ch = ""          # 功能键/方向键的 uChar 是 NUL，要靠虚拟键码识别
+        ctrl = bool(ev.dwControlKeyState &
+                    (self.LEFT_CTRL_PRESSED | self.RIGHT_CTRL_PRESSED))
+        vk = ev.wVirtualKeyCode
+        if ch:
+            code = ord(ch)
+            if ch in ("\r", "\n"):
+                return ["ENTER"]
+            if ch == "\x08":
+                return ["BACKSPACE"]
+            if ch == "\t":
+                return ["TAB"]
+            if ch == "\x1b":
+                return ["ESC"]
+            if 0x01 <= code <= 0x1A:
+                return ["CTRL_" + chr(ord("A") + code - 1)]
+            if code < 0x20 or code == 0x7F:
+                return []
+            return [ch]          # 含中文在内的任意字符
+        name = self.VK_NAMES.get(vk)
+        if name:
+            return [name]
+        return []
+
+
 class KeyReader(object):
     """把终端按键转成语义化名字：UP/DOWN/ENTER/F2/CTRL_Q/普通字符 ..."""
 
     def __init__(self):
         self.win = IS_WINDOWS
+        self.console = None
         if self.win:
             import msvcrt
             self.msvcrt = msvcrt
+            try:
+                probe = _WinConsoleInput()
+                if probe.available:
+                    self.console = probe
+            except Exception:
+                self.console = None
             self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
         else:
             import termios
@@ -2607,6 +2828,8 @@ class KeyReader(object):
 
     def enable(self):
         if self.win:
+            if self.console is not None:
+                return self.console.enable()
             return
         # 不能用 tty.setcbreak：它会保留 IXON，导致 Ctrl+Q/Ctrl+S 被终端当流控吃掉
         attrs = self.termios.tcgetattr(self.fd)
@@ -2617,6 +2840,10 @@ class KeyReader(object):
         self.termios.tcsetattr(self.fd, self.termios.TCSADRAIN, attrs)
 
     def disable(self):
+        if self.win:
+            if self.console is not None:
+                self.console.disable()
+            return
         if not self.win:
             try:
                 self.termios.tcsetattr(self.fd, self.termios.TCSADRAIN, self.old)
@@ -2640,11 +2867,15 @@ class KeyReader(object):
                 got = True
                 ch = self.msvcrt.getwch()
                 if ch in ("\x00", "\xe0"):
-                    if self.msvcrt.kbhit():
+                    # 第二个字节一定紧随其后，不能先 kbhit() 判断，
+                    # 否则会丢掉前缀、把 '<' / 'H' 之类的扫描码打进输入框。
+                    try:
                         code = self.msvcrt.getwch()
-                        name = self._WIN_SPECIAL.get(code, "")
-                        if name:
-                            keys.append(name)
+                    except Exception:
+                        continue
+                    name = self._WIN_SPECIAL.get(code, "")
+                    if name:
+                        keys.append(name)
                     continue
                 keys.extend(self._map_char(ch))
             if got:
@@ -2759,6 +2990,8 @@ class KeyReader(object):
 
     def read(self, timeout=0.05):
         if self.win:
+            if self.console is not None:
+                return self.console.read(timeout)
             return self._read_win(timeout)
         return self._read_posix(timeout)
 
@@ -2931,7 +3164,7 @@ class Tui(object):
 
         # 输入行
         if self.mode == "input":
-            prompt = " 输入: "
+            prompt = " 发送文件: " if "".join(self.input[:1]) == "@" else " 输入: "
         elif self.mode == "file":
             prompt = " 文件: "
         else:
@@ -2945,7 +3178,7 @@ class Tui(object):
         cursor_col = 1 + disp_width(prompt) + disp_width("".join(self.input[start:self.cursor])) + 1
 
         # 底栏
-        hint = " ↑↓选择  Tab切换  Enter发送  F2文件  F3目录  F5刷新  Ctrl+X退出 "
+        hint = " ↑↓选人  Tab切换  Enter发送  @路径发文件  F2/F3  F5刷新  Ctrl+X退出 "
         if self.busy:
             hint = " %s " % self.busy
         elif self.status:
@@ -2989,8 +3222,28 @@ class Tui(object):
             return
         if not text:
             return
+        if text.startswith("@"):
+            self.send_paths_arg(text[1:].strip(), cur)
+            return
         target = "%s:%d" % (cur.ip, cur.port)
         self._bg("发送中 ...", self.node.send_text, target, text, cur.proto)
+
+    def send_paths_arg(self, raw, cur):
+        if not raw:
+            self.status = "用法：@文件或文件夹路径（多个用空格分隔，含空格请加引号）"
+            return
+        paths = []
+        for item in split_paths_arg(raw):
+            p = os.path.abspath(os.path.expanduser(item))
+            if not os.path.exists(p):
+                self.status = "路径不存在：%s" % p
+                return
+            paths.append(p)
+        if not paths:
+            self.status = "没有识别到路径"
+            return
+        target = "%s:%d" % (cur.ip, cur.port)
+        self._bg("传输中 ...", self.node.send_paths, target, paths, cur.proto)
 
     def send_current_paths(self):
         cur = self.current()
@@ -3000,12 +3253,7 @@ class Tui(object):
         if not cur or not raw:
             self.status = "请先选择好友并输入路径"
             return
-        import shlex
-        try:
-            paths = [os.path.abspath(os.path.expanduser(p)) for p in shlex.split(raw)]
-        except ValueError as e:
-            self.status = "路径解析失败：%s" % e
-            return
+        paths = [os.path.abspath(os.path.expanduser(p)) for p in split_paths_arg(raw)]
         missing = [p for p in paths if not os.path.exists(p)]
         if missing:
             self.status = "路径不存在：%s" % missing[0]
@@ -3017,6 +3265,9 @@ class Tui(object):
         cur = self.current()
         if key in ("CTRL_Q", "CTRL_X", "CTRL_C", "EOF", "F10"):
             self.quit = True
+            return
+        if key == "RESIZE":
+            self.dirty = True
             return
         if key == "CTRL_L":
             sys.stdout.write("\x1b[2J")
