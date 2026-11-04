@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import errno
 import io
 import json
@@ -386,6 +387,7 @@ DEFAULT_CONFIG = {
     "transfer": {
         "packet_delay_ms": 50,  # v2 每个 100KB 包之间的间隔，与官方实现一致
         "tail_flush": True,     # v2 传输结束后补一个空包，确保对方处理完 END
+        "v2_text_base64": True, # 传书 v2 的文本正文是 Base64（1.1.25 起就是这样）
         "ack_timeout": 120,     # v1 等待 ACK 的超时（秒）
         "connect_timeout": 8,   # TCP 连接超时（秒）
         "chunk_size": DEFAULT_CHUNK,
@@ -1309,6 +1311,34 @@ def v2_parse(pkt: bytes):
     return headers, pkt[idx + 4: idx + 4 + size]
 
 
+def v2_encode_text(text: str) -> bytes:
+    """传书 v2 的文本正文是 Base64（QString → toLocal8Bit → toBase64）。"""
+    return base64.b64encode(text.encode("utf-8"))
+
+
+def v2_decode_text(body: bytes) -> str:
+    """解码传书 v2 的正文。
+
+    正常情况是 Base64(UTF-8)；如果对方发的是原始 UTF-8（老版本/其它工具），
+    解码结果不是合法 UTF-8 时按原文处理，两种都能兼容。
+    """
+    if not body:
+        return ""
+    cleaned = re.sub(rb"[^A-Za-z0-9+/=]", b"", body.strip())
+    if cleaned:
+        cleaned += b"=" * ((-len(cleaned)) % 4)   # Qt 的 fromBase64 会自动补 padding
+        try:
+            raw = base64.b64decode(cleaned, validate=False)
+        except Exception:
+            raw = b""
+        if raw:
+            try:
+                return raw.decode("utf-8")
+            except UnicodeDecodeError:
+                pass
+    return decode_utf8(body)
+
+
 class V2Session(object):
     """传书 1.3.x 的一条 TCP 连接：固定 100KB 包，无握手、无 ACK。"""
 
@@ -1381,8 +1411,8 @@ class V2Session(object):
             mtype = 0
 
         if mtype == V2_MSG_TEXT:
-            text = decode_utf8(body)
-            LOG.debug("v2 收到文本 %d 字节", len(body))
+            text = v2_decode_text(body) if self.node.cfg_v2_text_base64 else decode_utf8(body)
+            LOG.debug("v2 收到文本 正文 %d 字节 -> %r", len(body), text[:120])
             self.node._on_text(self.peer, text)
             return
 
@@ -1544,14 +1574,16 @@ class V2Session(object):
         return h
 
     async def send_text(self, text: str):
-        data = text.encode("utf-8")
-        if len(data) > V2_MAX_BODY:
-            raise ProtErr("文本太长（v2 单包上限 %d 字节）" % V2_MAX_BODY)
-        LOG.debug("v2 发送文本 %d 字节 %r", len(data), text[:120])
+        raw = text.encode("utf-8")
+        body = v2_encode_text(text) if self.node.cfg_v2_text_base64 else raw
+        if len(body) > V2_MAX_BODY:
+            raise ProtErr("文本太长（v2 单包正文上限 %d 字节，Base64 后约 %d 个字符）"
+                          % (V2_MAX_BODY, V2_MAX_BODY * 3 // 4))
+        LOG.debug("v2 发送文本 %d 字节（正文 %d 字节）%r", len(raw), len(body), text[:120])
         async with self.send_lock:
             h = self._headers(V2_MSG_TEXT)
-            h[b"body_size"] = str(len(data)).encode("ascii")
-            await self._send_packet(h, data)
+            h[b"body_size"] = str(len(body)).encode("ascii")
+            await self._send_packet(h, body)
             await self._pace()
 
     async def _pace(self):
@@ -1725,6 +1757,7 @@ class Node(object):
         self.cfg_ack_timeout = float(tr.get("ack_timeout", 120))
         self.cfg_packet_delay = max(0.0, float(tr.get("packet_delay_ms", 50)) / 1000.0)
         self.cfg_tail_flush = bool(tr.get("tail_flush", True))
+        self.cfg_v2_text_base64 = bool(tr.get("v2_text_base64", True))
         self.chunk_size = int(tr.get("chunk_size", DEFAULT_CHUNK))
 
         recv = rc.get("dir") or os.path.join(os.path.expanduser("~"), "ReceivedFiles")

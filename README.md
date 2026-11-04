@@ -179,13 +179,18 @@ uuid:xxx\r\n type:0\r\n body_size:123\r\n [file_stat:...] [file_type:...]
 | --- | --- |
 | `uuid` | 发送方 UUID（接收方靠它识别是谁） |
 | `type` | `0` 文本、`1` 文件、`2` 目录 |
-| `body_size` | 正文实际字节数 |
+| `body_size` | 正文实际字节数（文本时是 **Base64 之后**的长度） |
 | `file_stat` | `info` 文件信息、`data` 数据块、`end` 结束 |
 | `file_type` | `file` / `dir` |
 | `file_name` | 文件名（目录是 `xxx.tar.gz`） |
 | `file_total_size` | 文件总大小（目录是压缩包大小） |
 
 要点：
+- **文本正文是 Base64(UTF-8)**，不是明文。传书收到后会用 `uncryptData()`（就是 Base64 解码）
+  才显示，发送时也用 `encryptData()` 先编码——从 1.1.25 起就是这样（1.1.25 / 1.3.0 的二进制里
+  都能看到 `QByteArray::toBase64/fromBase64`）。发 `321` 在线上就是 `MzIx`。
+  本程序按此编码发送；接收时自动识别，若对方发的是原始 UTF-8 也能正确显示。
+  可用 `transfer.v2_text_base64` 关掉（只在与非传书客户端互通时需要）。
 - **没有 ACK**，发送方连续发：`info` → N 个 `data` → `end`。
 - 传目录时官方先用 `tar -zcf` 打包成 `<目录名>.tar.gz`，接收方再解压。
 - 单个 `data` 包的正文上限是 102400 - 头部长度，官方取 101376。
