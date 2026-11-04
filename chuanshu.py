@@ -1134,6 +1134,7 @@ class V1Session(object):
         self._rx_files.append(path)
         self.node.console.event({"type": "file_end", "peer": self.peer,
                                  "name": os.path.basename(path), "path": path})
+        LOG.info("v1 收到文件 %s（%d 字节）-> %s", os.path.basename(path), size, path)
         LOG.debug("v1 文件接收完成 total=%d name=%s", total, path)
         await self._write(V1_END_ONEFILE)
 
@@ -1166,10 +1167,12 @@ class V1Session(object):
 
     def _finish_rx(self):
         if self._rx_root:
+            target = os.path.join(self.node.receive_dir,
+                                  self._rx_root_actual or self._rx_root)
             self.node.console.event({"type": "file_end", "peer": self.peer,
                                      "name": self._rx_root_actual or self._rx_root,
-                                     "path": os.path.join(self.node.receive_dir,
-                                                          self._rx_root_actual or self._rx_root)})
+                                     "path": target})
+            LOG.info("v1 收到目录 %s -> %s", self._rx_root_actual or self._rx_root, target)
         self._rx_root = ""
         self._rx_root_actual = ""
         self._rx_files = []
@@ -1460,6 +1463,8 @@ class V2Session(object):
             return
         self.node.console.event({"type": "file_end", "peer": self.peer,
                                  "name": os.path.basename(final), "path": final})
+        LOG.info("v2 收到文件 %s（%d 字节）-> %s", os.path.basename(final),
+                 rx.get("written", 0), final)
 
     def _finalize_dir(self, tar_path: str, name: str):
         recv = self.node.receive_dir
@@ -1483,6 +1488,7 @@ class V2Session(object):
         for p in moved:
             self.node.console.event({"type": "file_end", "peer": self.peer,
                                      "name": os.path.basename(p), "path": p})
+            LOG.info("v2 收到目录 %s -> %s", os.path.basename(p), p)
 
     def _abort_rx(self):
         rx = self._rx
@@ -3246,20 +3252,31 @@ class Tui(object):
                 p = ev["peer"]
                 self.append(self.key_of(p), "我", ev["text"])
                 self.scroll = 0
-            elif t == "file_start":
-                p = ev["peer"]
-                self.append(self.key_of(p), "", "开始接收 %s（%s）" %
-                            (ev.get("name", ""), human_size(ev.get("size", 0))), "sys")
-            elif t == "file_end":
-                p = ev["peer"]
-                self.append(self.key_of(p), "", "已接收 %s → %s" %
-                            (ev.get("name", ""), ev.get("path", "")), "sys")
-            elif t == "file_error":
-                self.append(self.key_of(ev.get("peer")), "", "接收失败：%s" %
-                            ev.get("error", ""), "err")
-            elif t == "sent_file":
-                p = ev["peer"]
-                self.append(self.key_of(p), "", "已发送 %s" % ev.get("desc", ""), "sys")
+            elif t in ("file_start", "file_end", "file_error", "sent_file"):
+                p = ev.get("peer")
+                key = self.key_of(p) if p is not None else None
+                if t == "file_start":
+                    text = "开始接收 %s（%s）" % (ev.get("name", ""),
+                                                 human_size(ev.get("size", 0)))
+                    kind = "sys"
+                elif t == "file_end":
+                    text = "已接收 %s → %s" % (ev.get("name", ""), ev.get("path", ""))
+                    kind = "sys"
+                elif t == "file_error":
+                    text = "接收失败：%s" % ev.get("error", "")
+                    kind = "err"
+                else:
+                    text = "已发送 %s" % ev.get("desc", "")
+                    kind = "sys"
+                if key is not None:
+                    self.append(key, "", text, kind)
+                    cur = self.current()
+                    if t != "sent_file" and (not cur or self.key_of(cur) != key):
+                        # 文件不是来自当前会话：打未读标记 + 底部提示
+                        self.unread[key] = self.unread.get(key, 0) + 1
+                        self.status = "%s：%s" % (p.label(), text)
+                else:
+                    self.status = text
             elif t in ("log", "warn", "error"):
                 self.status = ev.get("text", "")
             elif t == "ui_error":
