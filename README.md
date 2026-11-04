@@ -224,7 +224,9 @@ uuid:xxx\r\n type:0\r\n body_size:123\r\n [file_stat:...] [file_type:...]
 | `transfer.ack_timeout` | 120 | v1 等 ACK 超时（秒） |
 | `transfer.connect_timeout` | 8 | TCP 连接超时（秒） |
 | `log.level` | warning | `debug`/`info`/`warning`/`error` |
-| `log.file` | 空 | 日志文件，空=输出到 stderr |
+| `log.file` | 空 | 日志文件，空=输出到 stderr；TUI 模式自动写 `~/.config/chuanshu/chuanshu.log` |
+| `log.max_mb` | 2 | 单个日志文件上限（MB），超过就轮转成 `.1`/`.2`…；0=不轮转 |
+| `log.backup_count` | 3 | 保留几个历史日志，总占用约 `max_mb × (backup_count+1)` |
 
 状态文件（自动生成的 MAC/UUID）在 `~/.config/chuanshu/state.json`
 （Windows 为 `%APPDATA%\chuanshu\state.json`）。

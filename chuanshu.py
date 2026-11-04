@@ -39,6 +39,7 @@ import errno
 import io
 import json
 import logging
+import logging.handlers
 import os
 import platform as _platform
 import queue
@@ -397,6 +398,8 @@ DEFAULT_CONFIG = {
     "log": {
         "level": "warning",     # debug / info / warning / error
         "file": "",
+        "max_mb": 2,            # 单个日志文件上限（MB），0 = 不轮转
+        "backup_count": 3,      # 保留几个历史日志（chuanshu.log.1 …）
     },
 }
 
@@ -788,14 +791,30 @@ class Console(object):
             self.write(ts + " " + str(ev))
 
 
-def setup_logging(level: str = "warning", logfile: str = ""):
+def setup_logging(level: str = "warning", logfile: str = "",
+                  max_mb: float = 2, backup_count: int = 3):
+    """初始化日志。
+
+    logfile 非空时写入文件，并按大小轮转（chuanshu.log / .1 / .2 …），
+    避免长时间运行把磁盘写满；max_mb <= 0 表示不轮转。
+    """
     lvl = getattr(logging, (level or "warning").upper(), logging.WARNING)
     root = logging.getLogger()
     for h in list(root.handlers):
+        try:
+            h.close()
+        except Exception:
+            pass
         root.removeHandler(h)
     fmt = logging.Formatter("%(asctime)s %(levelname)s %(message)s", "%H:%M:%S")
     if logfile:
-        handler = logging.FileHandler(logfile, encoding="utf-8")
+        ensure_dir(os.path.dirname(os.path.abspath(logfile)))
+        if max_mb and max_mb > 0:
+            handler = logging.handlers.RotatingFileHandler(
+                logfile, maxBytes=int(max_mb * 1024 * 1024),
+                backupCount=max(1, int(backup_count)), encoding="utf-8")
+        else:
+            handler = logging.FileHandler(logfile, encoding="utf-8")
     else:
         handler = logging.StreamHandler(sys.stderr)
     handler.setFormatter(fmt)
@@ -3648,8 +3667,12 @@ def cmd_tui(cfg, args):
         level = "info"
     log_cfg["level"] = level
     log_cfg["file"] = log_cfg.get("file") or os.path.join(config_home(), "chuanshu.log")
-    setup_logging(level, log_cfg["file"])
-    LOG.info("TUI 启动，日志: %s", log_cfg["file"])
+    setup_logging(level, log_cfg["file"],
+                  float(log_cfg.get("max_mb", 2) or 0),
+                  int(log_cfg.get("backup_count", 3) or 3))
+    LOG.info("TUI 启动，日志: %s（单文件上限 %.1f MB，保留 %d 个）",
+             log_cfg["file"], float(log_cfg.get("max_mb", 2) or 0),
+             int(log_cfg.get("backup_count", 3) or 3))
     return Tui(cfg, args).run()
 
 
@@ -4009,8 +4032,11 @@ def main(argv=None):
         cfg["receive"]["dir"] = args.dir
     if getattr(args, "peer", None):
         cfg["network"]["announce_peers"] = list(args.peer)
-    setup_logging(cfg.get("log", {}).get("level", "warning"),
-                  cfg.get("log", {}).get("file", ""))
+    log_cfg = cfg.get("log", {}) or {}
+    setup_logging(log_cfg.get("level", "warning"),
+                  log_cfg.get("file", ""),
+                  float(log_cfg.get("max_mb", 2) or 0),
+                  int(log_cfg.get("backup_count", 3) or 3))
     if IS_WINDOWS:
         ensure_vt_windows()
     ensure_event_loop_policy()

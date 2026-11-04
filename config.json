@@ -99,6 +99,14 @@
         // debug / info / warning / error
         "level": "warning",
         // 日志文件路径，留空 = 输出到标准错误
-        "file": ""
+        // TUI 模式会自动改用 ~/.config/chuanshu/chuanshu.log（避免打乱界面）
+        "file": "",
+
+        // 单个日志文件上限（MB），超过就轮转成 chuanshu.log.1、.2 …
+        // 设为 0 表示不限制（不建议长期运行）
+        "max_mb": 2,
+
+        // 保留几个历史日志；总占用约 max_mb × (backup_count + 1)
+        "backup_count": 3
     }
 }
