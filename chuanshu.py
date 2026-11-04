@@ -898,11 +898,23 @@ class V1Session(object):
         self.handshaken = False
         self.ready_ok = False
         self.ready_event = asyncio.Event()
+        self._pushback = b""
 
     # ---------------- 基础 ----------------
 
+    async def _read_exact(self, n: int) -> bytes:
+        """优先从握手残留的缓冲里取，再读 socket（防止吞掉第一帧）。"""
+        if self._pushback:
+            take = self._pushback[:n]
+            self._pushback = self._pushback[len(take):]
+            if len(take) == n:
+                return take
+            rest = await self.reader.readexactly(n - len(take))
+            return take + rest
+        return await self.reader.readexactly(n)
+
     async def _read9(self) -> int:
-        raw = await self.reader.readexactly(9)
+        raw = await self._read_exact(9)
         try:
             return int(raw.decode("ascii", "replace").strip() or "0", 16)
         except ValueError:
@@ -926,12 +938,40 @@ class V1Session(object):
 
     # ---------------- 握手 ----------------
 
+    def _split_signature(self, buf: bytes):
+        """切出 5 段签名，返回 (签名, 剩余字节)。
+
+        平台的最后一个字段没有分隔符，如果对方把签名和第一帧写进了同一个
+        TCP 段，必须按平台名的边界切开，否则会把第一帧吃进签名里。
+        """
+        parts = buf.split(b" ", 4)
+        if len(parts) < 5:
+            return None, b""
+        head_len = len(buf) - len(parts[4])
+        rest = parts[4]
+        for plat in KNOWN_PLATFORMS:
+            pb = plat.encode("ascii")
+            if rest == pb:
+                return buf, b""
+            if rest.startswith(pb):
+                cut = head_len + len(pb)
+                return buf[:cut], buf[cut:]
+        # 未知平台名：以第一个非可打印 ASCII 字节为界
+        for i, ch in enumerate(rest):
+            if ch < 0x20 or ch > 0x7E:
+                cut = head_len + i
+                return buf[:cut], buf[cut:]
+        return buf, b""
+
     def _signature_complete(self, buf: bytes) -> bool:
-        parts = buf.split(b" ")
+        sig, leftover = self._split_signature(buf)
+        if sig is None:
+            return False
+        if leftover:
+            return True
+        parts = sig.split(b" ")
         if len(parts) < 5:
             return False
-        if len(parts) > 5:
-            return True
         last = parts[4].decode("utf-8", "replace")
         if last in KNOWN_PLATFORMS:
             return True
@@ -955,7 +995,13 @@ class V1Session(object):
             buf += chunk
             if self._signature_complete(buf):
                 break
-        text = decode_utf8(buf).strip()
+        sig, leftover = self._split_signature(buf)
+        if sig is None:
+            sig, leftover = buf, b""
+        if leftover:
+            self._pushback += leftover
+            LOG.debug("v1 握手后紧跟 %d 字节数据，已留待帧解析", len(leftover))
+        text = decode_utf8(sig).strip()
         LOG.debug("v1 收到签名: %s", text)
         return text
 
@@ -971,7 +1017,7 @@ class V1Session(object):
         my_sig = self.node.identity.signature_v1().encode("utf-8")
         # 握手包必须一次性写入，传书用 readAll() 读取签名
         await self._write(V1_WHOAMI + my_sig)
-        t = await asyncio.wait_for(self.reader.readexactly(4), self.node.cfg_connect_timeout)
+        t = await asyncio.wait_for(self._read_exact(4), self.node.cfg_connect_timeout)
         if t != V1_READY:
             raise ProtErr("对方未按传书协议应答 (收到 %r)" % t)
         sig = await self._read_signature()
@@ -979,7 +1025,7 @@ class V1Session(object):
         self.handshaken = True
 
     async def handshake_in(self):
-        t = await asyncio.wait_for(self.reader.readexactly(4), self.node.cfg_connect_timeout)
+        t = await asyncio.wait_for(self._read_exact(4), self.node.cfg_connect_timeout)
         if t != V1_WHOAMI:
             raise ProtErr("非传书 v1 握手包 (收到 %r)" % t)
         sig = await self._read_signature()
@@ -1014,7 +1060,7 @@ class V1Session(object):
 
     async def _loop(self):
         while True:
-            t = await self.reader.readexactly(4)
+            t = await self._read_exact(4)
             if t == V1_TEXT:
                 await self._recv_text()
             elif t == V1_FILE:
@@ -1039,22 +1085,22 @@ class V1Session(object):
 
     async def _recv_text(self):
         n = await self._read9()
-        body = await self.reader.readexactly(n) if n else b""
+        body = await self._read_exact(n) if n else b""
         text = decode_utf8(body)
-        LOG.debug("v1 收到文本 %d 字节", n)
+        LOG.debug("v1 收到文本 %d 字节: %r", n, text[:120])
         self.node._on_text(self.peer, text)
 
     async def _recv_file(self):
         total = await self._read9()
         size = await self._read9()
         nlen = await self._read9()
-        name = decode_utf8(await self.reader.readexactly(nlen))
+        name = decode_utf8(await self._read_exact(nlen))
         path = self.node.alloc_receive_path(self._map_name(name), self.peer)
         if not path:
             # 路径非法时仍然把数据读掉，保持流同步
             remaining = size
             while remaining > 0:
-                chunk = await self.reader.readexactly(min(remaining, DEFAULT_CHUNK))
+                chunk = await self._read_exact(min(remaining, DEFAULT_CHUNK))
                 remaining -= len(chunk)
             await self._write(V1_END_ONEFILE)
             self.node.console.warn("收到非法文件路径，已丢弃: %r" % name)
@@ -1067,7 +1113,7 @@ class V1Session(object):
         if max_bytes and size > max_bytes:
             remaining = size
             while remaining > 0:
-                chunk = await self.reader.readexactly(min(remaining, DEFAULT_CHUNK))
+                chunk = await self._read_exact(min(remaining, DEFAULT_CHUNK))
                 remaining -= len(chunk)
             await self._write(V1_END_ONEFILE)
             self.node.console.error("文件超过大小限制，已丢弃: %s (%s)" % (name, human_size(size)))
@@ -1077,7 +1123,7 @@ class V1Session(object):
             with open(path, "wb") as f:
                 remaining = size
                 while remaining > 0:
-                    chunk = await self.reader.readexactly(min(remaining, DEFAULT_CHUNK))
+                    chunk = await self._read_exact(min(remaining, DEFAULT_CHUNK))
                     f.write(chunk)
                     remaining -= len(chunk)
         except OSError as e:
@@ -1099,7 +1145,7 @@ class V1Session(object):
 
     async def _recv_dir(self):
         nlen = await self._read9()
-        name = decode_utf8(await self.reader.readexactly(nlen))
+        name = decode_utf8(await self._read_exact(nlen))
         if "/" not in name:
             target = safe_join(self.node.receive_dir, name)
             if not target:
@@ -1141,8 +1187,10 @@ class V1Session(object):
         data = text.encode("utf-8")
         if len(data) > 0xFFFFFFFFF:
             raise ProtErr("文本太长")
+        frame = v1_text_frame(data)
+        LOG.debug("v1 发送文本 %d 字节 %r，帧(hex)=%s", len(data), text[:120], frame[:80].hex())
         async with self.send_lock:
-            await self._write(v1_text_frame(data))
+            await self._write(frame)
 
     async def send_paths(self, paths):
         items, total = v1_build_items(paths)
@@ -1474,6 +1522,7 @@ class V2Session(object):
         data = text.encode("utf-8")
         if len(data) > V2_MAX_BODY:
             raise ProtErr("文本太长（v2 单包上限 %d 字节）" % V2_MAX_BODY)
+        LOG.debug("v2 发送文本 %d 字节 %r", len(data), text[:120])
         async with self.send_lock:
             h = self._headers(V2_MSG_TEXT)
             h[b"body_size"] = str(len(data)).encode("ascii")
@@ -2040,9 +2089,17 @@ class Node(object):
             ip = m.group(1)
             explicit_port = int(m.group(2) or 0)
             matches = [p for p in peers if p.ip == ip]
-            if matches and not explicit_port:
+            if matches:
+                # 已经发现过这个 IP 就复用同一个好友对象，
+                # 否则事件的 key 会变成 "ip:x.x.x.x"，聊天记录就记不到好友名下。
                 matches.sort(key=lambda p: p.last_seen, reverse=True)
-                chosen = matches[0]
+                base = matches[0]
+                if explicit_port and explicit_port != base.port:
+                    chosen = Peer(base.proto, base.key, base.name, base.host,
+                                  base.platform, base.ip, explicit_port,
+                                  base.mac, base.uuid)
+                else:
+                    chosen = base
             else:
                 chosen = Peer(proto if proto in ("v1", "v2") else "auto", "ip:" + ip,
                               name=target, ip=ip, port=explicit_port)
@@ -3206,7 +3263,11 @@ class Tui(object):
             elif t in ("log", "warn", "error"):
                 self.status = ev.get("text", "")
             elif t == "ui_error":
-                self.status = "错误：" + ev.get("text", "")
+                msg = ev.get("text", "")
+                cur = self.current()
+                if cur:
+                    self.append(self.key_of(cur), "", "发送失败：%s" % msg, "err")
+                self.status = "错误：" + msg
         return changed
 
     # ---------------- 绘制 ----------------
@@ -3563,6 +3624,15 @@ def cmd_tui(cfg, args):
         console = make_console(cfg, args.no_color)
         console.error("当前 Windows 控制台不支持 ANSI/VT，请改用 Windows Terminal 或 chat 模式。")
         return 2
+    # TUI 会占用整个屏幕，日志必须写文件，否则会打乱界面
+    log_cfg = cfg.setdefault("log", {})
+    level = log_cfg.get("level", "warning")
+    if level not in ("debug", "info"):
+        level = "info"
+    log_cfg["level"] = level
+    log_cfg["file"] = log_cfg.get("file") or os.path.join(config_home(), "chuanshu.log")
+    setup_logging(level, log_cfg["file"])
+    LOG.info("TUI 启动，日志: %s", log_cfg["file"])
     return Tui(cfg, args).run()
 
 
