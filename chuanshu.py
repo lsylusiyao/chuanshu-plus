@@ -305,6 +305,29 @@ def split_paths_arg(text: str) -> list:
     return parts
 
 
+def split_text_paths(text: str):
+    """把输入行拆成 (文本, 路径列表)，支持「你好 @a.txt @b.pdf」这种混排。"""
+    text = (text or "").strip()
+    if not text:
+        return "", []
+    if text.startswith("@"):
+        return "", split_paths_arg(text[1:])
+    # 只认「行首或空白后面的 @」，避免把邮件地址里的 @ 当成路径
+    m = re.search(r"(?:^|\s)@", text)
+    if not m:
+        return text, []
+    head = text[:m.start()].strip()
+    return head, split_paths_arg(text[m.start():].strip()[1:])
+
+
+def quote_path_arg(path: str) -> str:
+    """把路径变成可以直接放进「@路径」里的写法（含空格时加引号）。"""
+    path = str(path)
+    if any(ch in path for ch in " \t\"'"):
+        return '"%s"' % path.replace('"', "'")
+    return path
+
+
 def ensure_dir(path: str) -> bool:
     try:
         if not os.path.isdir(path):
@@ -666,6 +689,44 @@ class Peer(object):
         return "<Peer %s %s %s:%s>" % (self.proto, self.label(), self.ip, self.port)
 
 
+# ---------------------------------------------------------------------------
+# 好友身份归并
+#
+# 同一台机器可能同时开着两代协议（v1 的 9695/9696 与 v2 的 39900/39901），
+# 或者我们自己的程序两个协议都启用，于是同一用户在好友列表里会出现两条。
+# 这里统一按「昵称 + IP」归并成一个人，并优先使用版本更高的协议（v2 > v1）。
+# ---------------------------------------------------------------------------
+
+PROTO_RANK = {"v1": 1, "v2": 2}
+
+
+def proto_rank(proto) -> int:
+    """协议高低：v2 比 v1 新，数字越大越优先。"""
+    return PROTO_RANK.get(proto or "", 0)
+
+
+def peer_identity(peer) -> tuple:
+    """会话身份：昵称 + IP。同一个人在两代协议下算同一个会话。"""
+    name = (getattr(peer, "name", "") or "").strip().lower()
+    ip = (getattr(peer, "ip", "") or "").strip()
+    if name and ip:
+        return ("name_ip", name, ip)
+    if ip:
+        return ("ip", ip)
+    if name:
+        return ("name", name)
+    return ("key", getattr(peer, "proto", "") or "", getattr(peer, "key", "") or "")
+
+
+def same_identity(a, b) -> bool:
+    return peer_identity(a) == peer_identity(b)
+
+
+def prefer_peer_key(peer) -> tuple:
+    """好友排序偏好：在线优先、高协议优先、新看到的优先。"""
+    return (not peer.online, -proto_rank(peer.proto), -peer.last_seen)
+
+
 # ============================================================================
 # 5. 控制台输出
 # ============================================================================
@@ -694,6 +755,7 @@ class Console(object):
         self.quiet = False
         self.sink = sink   # TUI 模式下把所有输出转成事件
         self.recorder = None   # 聊天记录落库回调（可选）
+        self.peer_map = None   # 事件里的好友 → 合并后的好友（两代协议归并用）
 
     def _to_sink(self, ev):
         if not self.sink:
@@ -753,6 +815,15 @@ class Console(object):
 
     def event(self, ev: dict):
         """打印一个来自网络的事件（同时写入本地聊天记录）。"""
+        mapper = self.peer_map
+        if mapper is not None and ev.get("peer") is not None:
+            try:
+                merged = mapper(ev["peer"])
+                if merged is not None and merged is not ev["peer"]:
+                    ev = dict(ev)
+                    ev["peer"] = merged
+            except Exception as e:
+                LOG.debug("合并好友失败: %s", e)
         if self.recorder is not None:
             try:
                 self.recorder(ev)
@@ -948,6 +1019,29 @@ class HistoryDB(object):
         with self._lock:
             rows = self.conn.execute(
                 "SELECT * FROM peers ORDER BY last_ts DESC").fetchall()
+        return [dict(r) for r in rows]
+
+    def recent_multi(self, keys, limit=200, max_id=None):
+        """按多个 (proto, peer_key) 一起取最近记录。
+
+        同一个人可能先走 v1、后来走 v2，聊天记录因此分散在两套 key 下，
+        合并显示时要一起读出来。
+        """
+        keys = [k for k in keys if k and k[0] and k[1]]
+        if not keys:
+            return []
+        cond = " OR ".join(["(proto=? AND peer_key=?)"] * len(keys))
+        sql = ("SELECT * FROM (SELECT * FROM messages WHERE (" + cond + ")"
+               + (" AND id<=?" if max_id else "")
+               + " ORDER BY id DESC LIMIT ?) ORDER BY id ASC")
+        args = []
+        for proto, key in keys:
+            args.extend([proto, key])
+        if max_id:
+            args.append(int(max_id))
+        args.append(int(limit))
+        with self._lock:
+            rows = self.conn.execute(sql, args).fetchall()
         return [dict(r) for r in rows]
 
     def recent_all(self, limit=50, needle=""):
@@ -1962,6 +2056,9 @@ class Node(object):
         self.advertise_ip = (local_ipv4s() or ["127.0.0.1"])[0]
         self._bcast_targets = broadcast_targets(self.broadcast_extra)
 
+        # 事件里的好友统一映射成「合并后」的好友，两代协议只留一条会话
+        self.console.peer_map = self.canonical_peer
+
         # 本地聊天记录（SQLite）
         self.history = None
         hist = self.cfg.get("history", {}) or {}
@@ -2272,10 +2369,18 @@ class Node(object):
     def _expire_peers(self):
         now = time.time()
         with self._peer_lock:
+            gone = []
             for key, p in list(self._peers.items()):
                 if now - p.last_seen > self.peer_timeout:
                     self._peers.pop(key, None)
-                    self.console.event({"type": "peer_bye", "peer": p})
+                    gone.append(p)
+            alive = set(peer_identity(q) for q in self._peers.values())
+        for p in gone:
+            if peer_identity(p) in alive:
+                # 同一好友的另一代协议还在广播，不算下线
+                continue
+            if self.console:
+                self.console.event({"type": "peer_bye", "peer": p})
 
     # ---------------- 好友表 ----------------
 
@@ -2301,7 +2406,8 @@ class Node(object):
                     p.ip = ip
                 p.touch()
         if is_new and self.console:
-            self.console.event({"type": "peer_new", "peer": p})
+            # 同一个人可能先被 v1 发现，这里只提示合并后的那一条
+            self.console.event({"type": "peer_new", "peer": self.canonical_peer(p)})
         return p
 
     def _register_v2_peer(self, uuid_str, ip, name="", platform="", port=None) -> Peer:
@@ -2328,16 +2434,63 @@ class Node(object):
                     p.port = port
                 p.touch()
         if is_new and self.console:
-            self.console.event({"type": "peer_new", "peer": p})
+            self.console.event({"type": "peer_new", "peer": self.canonical_peer(p)})
         return p
 
     def _remove_peer(self, proto, key):
         with self._peer_lock:
             p = self._peers.pop((proto, key), None)
-        if p and self.console:
+            still = bool(p) and any(peer_identity(q) == peer_identity(p)
+                                    for q in self._peers.values())
+        if p and not still and self.console:
             self.console.event({"type": "peer_bye", "peer": p})
 
+    # ---------------- 两代协议归并 ----------------
+
+    def _group_locked(self, peer) -> list:
+        """同一个人在两代协议下的全部条目：在线优先 → 高协议优先 → 最新优先。"""
+        ident = peer_identity(peer)
+        members = [q for q in self._peers.values() if peer_identity(q) == ident]
+        if not any((q.proto, q.key) == (peer.proto, peer.key) for q in members):
+            members.append(peer)
+        members.sort(key=prefer_peer_key)
+        return members
+
+    def group_members(self, peer) -> list:
+        """返回同一好友的全部协议条目（已按优先级排序）。"""
+        if peer is None:
+            return []
+        with self._peer_lock:
+            return self._group_locked(peer)
+
+    def canonical_peer(self, peer):
+        """把任一条目映射成合并后的好友对象。
+
+        事件（收到消息/文件）里带的是各自的协议条目，统一映射到这一条，
+        这样同一个人的 v1/v2 消息都落进同一个会话、同一条聊天记录。
+        """
+        if peer is None:
+            return None
+        with self._peer_lock:
+            group = self._group_locked(peer)
+        return group[0] if group else peer
+
     def peers(self) -> list:
+        """好友列表：同一个人只出现一次（优先 v2）。"""
+        with self._peer_lock:
+            items = []
+            seen = set()
+            for p in sorted(self._peers.values(), key=prefer_peer_key):
+                ident = peer_identity(p)
+                if ident in seen:
+                    continue
+                seen.add(ident)
+                items.append(p)
+        items.sort(key=lambda p: (not p.online, p.name.lower(), p.ip))
+        return items
+
+    def all_peers(self) -> list:
+        """不归并的原始好友表（按协议分开），供 --proto 显式指定时使用。"""
         with self._peer_lock:
             items = list(self._peers.values())
         items.sort(key=lambda p: (not p.online, p.name.lower(), p.ip))
@@ -2348,9 +2501,9 @@ class Node(object):
         target = (target or "").strip()
         if not target:
             raise ProtErr("请用 --to 指定好友（IP、昵称或序号）")
-        peers = self.peers()
-        if proto in ("v1", "v2"):
-            peers = [p for p in peers if p.proto == proto]
+        # 显式指定协议时要能选中低协议的那一条，所以用不归并的原始表
+        peers = [p for p in self.all_peers() if p.proto == proto] \
+            if proto in ("v1", "v2") else self.peers()
         chosen = None
         explicit_port = 0
 
@@ -2446,6 +2599,28 @@ class Node(object):
     async def _ensure_session(self, peer: Peer):
         if peer.proto == "auto":
             peer = await self._detect_proto(peer)
+        last_err = None
+        for cand in self._candidates(peer):
+            try:
+                return await self._open_session(cand)
+            except ProtErr as e:
+                if last_err is not None:
+                    LOG.info("%s 也不可用: %s", cand.proto, e)
+                last_err = e
+        raise last_err or ProtErr("无法连接 %s" % peer.label())
+
+    def _candidates(self, peer) -> list:
+        """优先高协议；高协议连不上时退回到同一好友的另一代协议条目。"""
+        out = [peer]
+        for m in self.group_members(peer):
+            if (m.proto, m.key) == (peer.proto, peer.key):
+                continue
+            if not m.online:
+                continue
+            out.append(m)
+        return out
+
+    async def _open_session(self, peer: Peer):
         key = (peer.proto, peer.key)
         sess = self._sessions.get(key)
         if sess is not None and not sess.closed:
@@ -2580,8 +2755,8 @@ class Node(object):
         peer = await self._resolve_wait(target, proto)
         sess = await self._ensure_session(peer)
         await sess.send_text(text)
-        self.console.event({"type": "sent", "peer": peer, "text": text})
-        return peer
+        self.console.event({"type": "sent", "peer": sess.peer or peer, "text": text})
+        return sess.peer or peer
 
     def send_paths(self, target, paths, proto="auto", timeout=None):
         timeout = timeout or self._estimate_timeout(paths)
@@ -2590,10 +2765,9 @@ class Node(object):
     async def _send_paths(self, target, paths, proto):
         peer = await self._resolve_wait(target, proto)
         sess = await self._ensure_session(peer)
-        if sess.proto != peer.proto:
-            raise ProtErr("协议不一致")
+        # 高协议连不上时会自动退回另一代协议，所以不再比对 sess.proto
         await sess.send_paths_or_files(paths)
-        return peer
+        return sess.peer or peer
 
     def _estimate_timeout(self, paths):
         total = 0
@@ -3581,8 +3755,12 @@ class Tui(object):
         # 本地聊天记录
         self.history = getattr(self.node, "history", None)
         self._db_peers = []
+        self._db_keys = {}          # 会话身份 -> 该会话出现过的 [(proto, key)]
         self._loaded = set()
         self._history_max_id = self.history.latest_id() if self.history else 0
+        # 拖拽/粘贴进来的一段字符：先攒一下，确认是磁盘上的路径再自动加 @
+        self._drop_chars = []
+        self._drop_deadline = 0.0
 
     # ---------------- 数据 ----------------
 
