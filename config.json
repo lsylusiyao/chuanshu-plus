@@ -108,7 +108,10 @@
     "ui": {
         "color": true,
         "time_format": "%H:%M:%S",
-        "language": "zh"
+        "language": "zh",
+
+        // TUI 里用鼠标滚轮翻聊天记录（Linux 下会占用终端鼠标，复制文字请按住 Shift 拖选）
+        "mouse_wheel": true
     },
 
     "log": {

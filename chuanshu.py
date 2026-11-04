@@ -397,6 +397,7 @@ DEFAULT_CONFIG = {
         "color": True,
         "time_format": "%H:%M:%S",
         "language": "zh",
+        "mouse_wheel": True,   # TUI 里用鼠标滚轮翻聊天记录
     },
     "log": {
         "level": "warning",     # debug / info / warning / error
@@ -2991,14 +2992,18 @@ class _WinConsoleInput(object):
     """
 
     KEY_EVENT = 0x0001
+    MOUSE_EVENT = 0x0002
     WINDOW_BUFFER_SIZE_EVENT = 0x0004
 
     ENABLE_PROCESSED_INPUT = 0x0001
     ENABLE_LINE_INPUT = 0x0002
     ENABLE_ECHO_INPUT = 0x0004
     ENABLE_WINDOW_INPUT = 0x0008
+    ENABLE_MOUSE_INPUT = 0x0010
     ENABLE_QUICK_EDIT_MODE = 0x0040
     ENABLE_EXTENDED_FLAGS = 0x0080
+
+    MOUSE_WHEELED = 0x0004
 
     LEFT_CTRL_PRESSED = 0x0008
     RIGHT_CTRL_PRESSED = 0x0004
@@ -3020,6 +3025,9 @@ class _WinConsoleInput(object):
         self.wintypes = wintypes
         self.k32 = ctypes.windll.kernel32
 
+        class COORD(ctypes.Structure):
+            _fields_ = [("X", ctypes.c_short), ("Y", ctypes.c_short)]
+
         class KEY_EVENT_RECORD(ctypes.Structure):
             _fields_ = [
                 ("bKeyDown", wintypes.BOOL),
@@ -3030,14 +3038,24 @@ class _WinConsoleInput(object):
                 ("dwControlKeyState", wintypes.DWORD),
             ]
 
+        class MOUSE_EVENT_RECORD(ctypes.Structure):
+            _fields_ = [
+                ("dwMousePosition", COORD),
+                ("dwButtonState", wintypes.DWORD),
+                ("dwControlKeyState", wintypes.DWORD),
+                ("dwEventFlags", wintypes.DWORD),
+            ]
+
         class _Event(ctypes.Union):
             _fields_ = [("KeyEvent", KEY_EVENT_RECORD),
+                        ("MouseEvent", MOUSE_EVENT_RECORD),
                         ("_pad", ctypes.c_byte * 16)]
 
         class INPUT_RECORD(ctypes.Structure):
             _fields_ = [("EventType", wintypes.WORD), ("Event", _Event)]
 
         self.KEY_EVENT_RECORD = KEY_EVENT_RECORD
+        self.MOUSE_EVENT_RECORD = MOUSE_EVENT_RECORD
         self.INPUT_RECORD = INPUT_RECORD
 
         # 64 位下必须声明 argtypes/restype，否则 HANDLE 会被截断成 32 位
@@ -3087,13 +3105,17 @@ class _WinConsoleInput(object):
             return None
         return h
 
-    def enable(self):
+    def enable(self, mouse=False):
         if not self.available:
             return False
         mode = self.old_mode.value
         mode &= ~(self.ENABLE_LINE_INPUT | self.ENABLE_ECHO_INPUT |
                   self.ENABLE_PROCESSED_INPUT | self.ENABLE_QUICK_EDIT_MODE)
         mode |= self.ENABLE_WINDOW_INPUT | self.ENABLE_EXTENDED_FLAGS
+        if mouse:
+            mode |= self.ENABLE_MOUSE_INPUT
+        else:
+            mode &= ~self.ENABLE_MOUSE_INPUT
         return bool(self.k32.SetConsoleMode(self.handle, mode))
 
     def disable(self):
@@ -3122,6 +3144,9 @@ class _WinConsoleInput(object):
             if rec.EventType == self.WINDOW_BUFFER_SIZE_EVENT:
                 keys.append("RESIZE")
                 continue
+            if rec.EventType == self.MOUSE_EVENT:
+                keys.extend(self._map_mouse(rec.Event.MouseEvent))
+                continue
             if rec.EventType != self.KEY_EVENT:
                 continue
             ev = rec.Event.KeyEvent
@@ -3135,6 +3160,17 @@ class _WinConsoleInput(object):
             else:
                 keys.extend(mapped)
         return keys
+
+    def _map_mouse(self, ev):
+        if ev.dwEventFlags != self.MOUSE_WHEELED:
+            return []
+        # 滚轮增量在高 16 位，单位 120
+        raw = (ev.dwButtonState >> 16) & 0xFFFF
+        delta = self.ctypes.c_short(raw).value
+        if delta == 0:
+            return []
+        notches = max(1, abs(delta) // 120)
+        return ["WHEEL_UP" if delta > 0 else "WHEEL_DOWN"] * notches
 
     def _map_key(self, ev):
         ch = ev.uChar or ""
@@ -3190,10 +3226,11 @@ class KeyReader(object):
             self.buf = b""
             self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
 
-    def enable(self):
+    def enable(self, mouse=False):
+        self.mouse = bool(mouse)
         if self.win:
             if self.console is not None:
-                return self.console.enable()
+                return self.console.enable(mouse=self.mouse)
             return
         # 不能用 tty.setcbreak：它会保留 IXON，导致 Ctrl+Q/Ctrl+S 被终端当流控吃掉
         attrs = self.termios.tcgetattr(self.fd)
@@ -3202,12 +3239,27 @@ class KeyReader(object):
         attrs[6][self.termios.VMIN] = 1
         attrs[6][self.termios.VTIME] = 0
         self.termios.tcsetattr(self.fd, self.termios.TCSADRAIN, attrs)
+        if self.mouse:
+            # 开启 SGR 鼠标上报：滚轮会变成 ESC[<64;x;yM / ESC[<65;x;yM
+            try:
+                sys.stdout.write("\x1b[?1000h\x1b[?1006h")
+                sys.stdout.flush()
+                self._mouse_on = True
+            except Exception:
+                self._mouse_on = False
 
     def disable(self):
         if self.win:
             if self.console is not None:
                 self.console.disable()
             return
+        if getattr(self, "_mouse_on", False):
+            try:
+                sys.stdout.write("\x1b[?1006l\x1b[?1000l")
+                sys.stdout.flush()
+            except Exception:
+                pass
+            self._mouse_on = False
         if not self.win:
             try:
                 self.termios.tcsetattr(self.fd, self.termios.TCSADRAIN, self.old)
@@ -3286,6 +3338,18 @@ class KeyReader(object):
             if b[0] == 0x1B:
                 if len(b) == 1:
                     break
+                if b.startswith(b"\x1b[<"):
+                    # SGR 鼠标：ESC [ < Cb ; Cx ; Cy (M|m)
+                    end = -1
+                    for i in range(3, len(b)):
+                        if b[i] in (0x4D, 0x6D):
+                            end = i
+                            break
+                    if end < 0:
+                        break
+                    keys.extend(self._parse_mouse(b[:end + 1]))
+                    self.buf = b[end + 1:]
+                    continue
                 matched = False
                 for seq, name in self._SEQ:
                     if b.startswith(seq):
@@ -3323,6 +3387,18 @@ class KeyReader(object):
             text = self.decoder.decode(chunk, final=False)
             keys.extend(list(text))
         return [k for k in keys if k != "IGNORE"]
+
+    @staticmethod
+    def _parse_mouse(seq: bytes):
+        """解析 SGR 鼠标序列，只关心滚轮。"""
+        try:
+            body = seq[3:-1].decode("ascii", "replace")
+            cb = int(body.split(";")[0])
+        except (ValueError, IndexError):
+            return []
+        if cb & 64:                    # 64/65 = 滚轮上/下
+            return ["WHEEL_UP" if (cb & 1) == 0 else "WHEEL_DOWN"]
+        return []                      # 点击等忽略
 
     def _map_control(self, code):
         if code == 0x0D:
@@ -3494,6 +3570,8 @@ class Tui(object):
         self.picker = None
         self._last_picker_dir = os.getcwd()
         self.scroll = 0
+        self._max_scroll = 0
+        self.mouse = bool((cfg.get("ui", {}) or {}).get("mouse_wheel", True))
         self.busy = ""
         self.status = ""
         self.quit = False
@@ -3709,8 +3787,15 @@ class Tui(object):
                 chat.append(("", ""))
 
             visible = body_h
-            if len(chat) > visible:
-                end = len(chat) - self.scroll
+            total = len(chat)
+            self._max_scroll = max(0, total - visible)
+            self.scroll = max(0, min(self.scroll, self._max_scroll))
+            if self.scroll and chat:
+                # 标题行尾部提示已上翻多少行（纯文本，避免影响宽度计算）
+                head, head_color = chat[0]
+                chat[0] = (head + "   ↑%d 行" % self.scroll, head_color)
+            if self._max_scroll:
+                end = total - self.scroll
                 start = max(0, end - visible)
                 chat = chat[start:end]
                 if not chat:
@@ -3905,11 +3990,14 @@ class Tui(object):
                 self.scroll = 0
                 self.dirty = True
             return
-        if key in ("PGUP", "PGDN"):
+        if key in ("PGUP", "PGDN", "WHEEL_UP", "WHEEL_DOWN"):
             cols, rows = shutil.get_terminal_size((80, 24))
-            step = max(3, (rows - 3) // 2)
-            if key == "PGUP":
-                self.scroll += step
+            if key in ("PGUP", "PGDN"):
+                step = max(3, rows - 6)          # 整页
+            else:
+                step = 3                          # 滚轮一格 3 行
+            if key in ("PGUP", "WHEEL_UP"):
+                self.scroll = min(self.scroll + step, self._max_scroll)
             else:
                 self.scroll = max(0, self.scroll - step)
             self.dirty = True
@@ -3975,7 +4063,7 @@ class Tui(object):
         if self.node.unavailable:
             self.status = "端口被占用：%s（本机传书在运行？）" % "、".join(self.node.unavailable)
         self.node.send_hello()
-        self.keys.enable()
+        self.keys.enable(mouse=self.mouse)
         sys.stdout.write("\x1b[?1049h\x1b[2J")
         try:
             while not self.quit:
