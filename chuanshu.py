@@ -311,13 +311,16 @@ def split_text_paths(text: str):
     if not text:
         return "", []
     if text.startswith("@"):
-        return "", split_paths_arg(text[1:])
-    # 只认「行首或空白后面的 @」，避免把邮件地址里的 @ 当成路径
-    m = re.search(r"(?:^|\s)@", text)
-    if not m:
-        return text, []
-    head = text[:m.start()].strip()
-    return head, split_paths_arg(text[m.start():].strip()[1:])
+        head, body = "", text
+    else:
+        # 只认「行首或空白后面的 @」，避免把邮件地址里的 @ 当成路径
+        m = re.search(r"(?:^|\s)@", text)
+        if not m:
+            return text, []
+        head, body = text[:m.start()].strip(), text[m.start():].strip()
+    # 允许每个路径各带一个 @：@a.txt @b.pdf
+    body = re.sub(r"(^|\s)@", r"\1", body).strip()
+    return head, split_paths_arg(body)
 
 
 def quote_path_arg(path: str) -> str:
@@ -725,6 +728,24 @@ def same_identity(a, b) -> bool:
 def prefer_peer_key(peer) -> tuple:
     """好友排序偏好：在线优先、高协议优先、新看到的优先。"""
     return (not peer.online, -proto_rank(peer.proto), -peer.last_seen)
+
+
+def proto_label(node, peer) -> str:
+    """协议列：同一个人两代协议都支持时显示成 "v2+v1"（按优先级排）。"""
+    protos = []
+    if node is not None:
+        try:
+            protos = [m.proto for m in node.group_members(peer)]
+        except Exception:
+            protos = []
+    if not protos:
+        protos = [peer.proto]
+    out = []
+    for x in protos:
+        if x and x not in out:
+            out.append(x)
+    out.sort(key=lambda x: -proto_rank(x))
+    return "+".join(out)
 
 
 # ============================================================================
@@ -2388,6 +2409,9 @@ class Node(object):
         key = ("v1", mac)
         is_new = False
         with self._peer_lock:
+            # v1 的签名里一定有昵称：顺手把同一 IP 上的占位昵称改成真名，
+            # 否则 v1/v2 两条记录的名字对不上，就归并不了。
+            self._adopt_real_name_locked(ip, name)
             p = self._peers.get(key)
             if p is None:
                 # v1 协议不携带端口，固定用 9696 连接对方
@@ -2407,7 +2431,7 @@ class Node(object):
                 p.touch()
         if is_new and self.console:
             # 同一个人可能先被 v1 发现，这里只提示合并后的那一条
-            self.console.event({"type": "peer_new", "peer": self.canonical_peer(p)})
+            self._emit_peer_new(p)
         return p
 
     def _register_v2_peer(self, uuid_str, ip, name="", platform="", port=None) -> Peer:
@@ -2418,6 +2442,11 @@ class Node(object):
         with self._peer_lock:
             p = self._peers.get(key)
             if p is None:
+                if name:
+                    self._adopt_real_name_locked(ip, name)
+                else:
+                    # v2 的对端连接首包里没有昵称，借用同一 IP 上已知的名字
+                    name = self._guess_name_locked(ip)
                 p = Peer("v2", uuid_str, name or ("未知设备 %s" % (uuid_str[:8])),
                          "", platform, ip, port or V2_TCP_PORT, uuid_str=uuid_str)
                 p.timeout = self.peer_timeout
@@ -2426,6 +2455,7 @@ class Node(object):
             else:
                 if name:
                     p.name = name
+                    self._adopt_real_name_locked(ip, name)
                 if platform:
                     p.platform = platform
                 if ip:
@@ -2434,8 +2464,17 @@ class Node(object):
                     p.port = port
                 p.touch()
         if is_new and self.console:
-            self.console.event({"type": "peer_new", "peer": self.canonical_peer(p)})
+            self._emit_peer_new(p)
         return p
+
+    def _emit_peer_new(self, p):
+        """只在「这个人第一次上线」时提示；换个协议再来一次不算新好友。"""
+        with self._peer_lock:
+            dup = any(q is not p and peer_identity(q) == peer_identity(p)
+                      for q in self._peers.values())
+        if dup:
+            return
+        self.console.event({"type": "peer_new", "peer": self.canonical_peer(p)})
 
     def _remove_peer(self, proto, key):
         with self._peer_lock:
@@ -2446,6 +2485,25 @@ class Node(object):
             self.console.event({"type": "peer_bye", "peer": p})
 
     # ---------------- 两代协议归并 ----------------
+
+    _PLACEHOLDER_PREFIX = "未知设备 "
+
+    def _guess_name_locked(self, ip) -> str:
+        """同一 IP 上已经知道的昵称（v2 的对端连接首包里没有昵称）。"""
+        if not ip:
+            return ""
+        for q in self._peers.values():
+            if q.ip == ip and q.name and not q.name.startswith(self._PLACEHOLDER_PREFIX):
+                return q.name
+        return ""
+
+    def _adopt_real_name_locked(self, ip, name):
+        """把同一 IP 上的占位昵称换成真名，让 v1/v2 两条记录能归并成一条。"""
+        if not ip or not name:
+            return
+        for q in self._peers.values():
+            if q.ip == ip and (not q.name or q.name.startswith(self._PLACEHOLDER_PREFIX)):
+                q.name = name
 
     def _group_locked(self, peer) -> list:
         """同一个人在两代协议下的全部条目：在线优先 → 高协议优先 → 最新优先。"""
@@ -2861,14 +2919,15 @@ def ensure_vt_windows() -> bool:
         return False
 
 
-def print_peer_table(console, peers):
+def print_peer_table(console, peers, node=None):
     if not peers:
         console.warn("没有发现好友：请确认对方已打开传书、双方在同一网段，且防火墙放行 UDP 9695/39900。")
         return
     header = ["序号", "昵称", "IP 地址", "端口", "协议", "平台", "主机"]
     rows = []
     for i, p in enumerate(peers, 1):
-        rows.append(["%d" % i, p.label(), p.ip, str(p.port), p.proto,
+        proto = proto_label(node, p) if node is not None else p.proto
+        rows.append(["%d" % i, p.label(), p.ip, str(p.port), proto,
                      p.platform or "-", p.host or "-"])
     widths = [disp_width(h) for h in header]
     for r in rows:
@@ -2910,11 +2969,12 @@ def cmd_discover(cfg, args):
         peers = node.peers()
         if args.json:
             data = [{"name": p.name, "ip": p.ip, "port": p.port, "proto": p.proto,
+                     "protos": [m.proto for m in node.group_members(p)],
                      "platform": p.platform, "host": p.host, "key": p.key,
                      "online": p.online} for p in peers]
             sys.stdout.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
         else:
-            print_peer_table(console, peers)
+            print_peer_table(console, peers, node)
     finally:
         node.stop()
 
@@ -3097,7 +3157,7 @@ def cmd_chat(cfg, args):
             if line in ("/help", "/h"):
                 console.raw(CHAT_HELP)
             elif line in ("/peers", "/ls"):
-                print_peer_table(console, peers)
+                print_peer_table(console, peers, node)
             elif line.startswith("/to "):
                 target = line[4:].strip()
                 try:
@@ -3765,7 +3825,10 @@ class Tui(object):
     # ---------------- 数据 ----------------
 
     def load_history_peers(self):
-        """把数据库里出现过的联系人补进列表（离线也能翻记录）。"""
+        """把数据库里出现过的联系人补进列表（离线也能翻记录）。
+
+        同一个人可能先走 v1、后来走 v2，数据库里是两行；这里合成一条。
+        """
         if not self.history:
             return
         try:
@@ -3773,17 +3836,43 @@ class Tui(object):
         except Exception as e:
             LOG.debug("读取历史联系人失败: %s", e)
             return
-        peers = []
+        groups = {}
         for row in rows:
             p = Peer(row["proto"], row["peer_key"],
-                     row["name"] or (row["peer_key"] or "")[:8],
+                     row["name"] or "",
                      row["host"] or "", row["platform"] or "",
                      row["ip"] or "", int(row["port"] or 0))
             p.last_seen = 0.0     # 历史联系人按离线处理
             p.timeout = 60
-            peers.append(p)
+            groups.setdefault(peer_identity(p), []).append(p)
+        peers = []
+        keys = {}
+        for ident, items in groups.items():
+            items.sort(key=lambda p: (-proto_rank(p.proto), p.proto))
+            rep = items[0]
+            rep.last_seen = 0.0
+            rep.timeout = 60
+            peers.append(rep)
+            keys[ident] = [(p.proto, p.key) for p in items]
         self._db_peers = peers
+        self._db_keys = keys
         self.dirty = True
+
+    def history_keys(self, peer) -> list:
+        """一个会话可能对应的全部 (proto, key)：两代协议的记录都算同一个人。"""
+        if peer is None:
+            return []
+        keys = []
+        for m in self.node.group_members(peer):
+            keys.append((m.proto, m.key))
+        for kv in self._db_keys.get(peer_identity(peer), []):
+            keys.append(tuple(kv))
+        keys.append((peer.proto, peer.key))
+        out = []
+        for kv in keys:
+            if kv and kv[0] and kv[1] and kv not in out:
+                out.append(kv)
+        return out
 
     def ensure_loaded(self, peer):
         """第一次切到某个好友时，从数据库把最近记录读进内存。"""
@@ -3794,8 +3883,8 @@ class Tui(object):
             return
         self._loaded.add(key)
         try:
-            rows = self.history.recent(peer.proto, peer.key, limit=200,
-                                       max_id=self._history_max_id)
+            rows = self.history.recent_multi(self.history_keys(peer), limit=200,
+                                             max_id=self._history_max_id)
         except Exception as e:
             LOG.debug("读取聊天记录失败: %s", e)
             return
@@ -3818,9 +3907,9 @@ class Tui(object):
         self.msgs[key] = items + self.msgs.get(key, [])
 
     def refresh_peers(self):
-        old = [(p.proto, p.key) for p in self.peers]
+        old = [self.key_of(p) for p in self.peers]
         merged = {}
-        for p in self.node.peers():
+        for p in self.node.peers():          # Node 已经按身份归并，优先 v2
             merged[self.key_of(p)] = p
         for p in self._db_peers:
             k = self.key_of(p)
@@ -3829,7 +3918,7 @@ class Tui(object):
         peers = list(merged.values())
         peers.sort(key=lambda p: (not p.online, p.name.lower(), p.ip))
         self.peers = peers
-        if old != [(p.proto, p.key) for p in peers]:
+        if old != [self.key_of(p) for p in peers]:
             self.dirty = True
         if self.sel >= len(self.peers):
             self.sel = max(0, len(self.peers) - 1)
@@ -3841,7 +3930,10 @@ class Tui(object):
 
     @staticmethod
     def key_of(peer):
-        return (peer.proto, peer.key)
+        """会话标识：同一个人在两代协议下共用同一个会话。"""
+        if peer is None:
+            return None
+        return peer_identity(peer)
 
     def append(self, key, who, text, kind="msg"):
         item = {"t": now_str(self.console.time_format), "who": who, "text": text, "kind": kind}
@@ -3950,8 +4042,9 @@ class Tui(object):
         else:
             chat = []
             if cur:
-                chat.append((" 与 %s (%s)  %s/%s" % (cur.label(), cur.ip, cur.proto,
-                                                    cur.platform or "?"), "bold"))
+                chat.append((" 与 %s (%s)  %s/%s" % (cur.label(), cur.ip,
+                                                     proto_label(self.node, cur),
+                                                     cur.platform or "?"), "bold"))
                 for m in self.msgs.get(self.key_of(cur), []):
                     if m["kind"] == "msg":
                         prefix = "[%s] %s: " % (m["t"], m["who"])
@@ -3991,7 +4084,9 @@ class Tui(object):
             out.append(left_txt + self.console.c("│", "grey") + right_txt)
 
         # 输入行
-        prompt = " 发送文件: " if "".join(self.input[:1]) == "@" else " 输入: "
+        line_text = "".join(self.input)
+        fs_mode = line_text.lstrip().startswith("@") or " @" in line_text
+        prompt = " 发送文件: " if fs_mode else " 输入: "
         avail = max(10, cols - disp_width(prompt) - 1)
         start = 0
         while start < self.cursor and disp_width("".join(self.input[start:self.cursor])) > avail - 1:
@@ -4004,7 +4099,7 @@ class Tui(object):
         if self.picker is not None:
             hint = " ↑↓选择  Enter进入/发送  Space标记  F9发送标记  Backspace上级  Esc取消 "
         else:
-            hint = " ↑↓选人  Tab切换  Enter发送  @路径  F2选择文件  F5刷新  Ctrl+X退出 "
+            hint = " ↑↓选人  Tab切换  Enter发送  @路径/拖入文件自动@  F2选择文件  F5刷新  Ctrl+X退出 "
         if self.busy:
             hint = " %s " % self.busy
         elif self.status:
@@ -4105,28 +4200,150 @@ class Tui(object):
             return
         if not text:
             return
-        if text.startswith("@"):
-            self.send_paths_arg(text[1:].strip(), cur)
-            return
+        # 支持「你好 @a.txt @b.pdf」：文字和多个文件/文件夹一起发
+        head, items = split_text_paths(text)
         target = "%s:%d" % (cur.ip, cur.port)
-        self._bg("发送中 ...", self.node.send_text, target, text, cur.proto)
+        if not items:
+            self._bg("发送中 ...", self.node.send_text, target, head or text, cur.proto)
+            return
+        paths, bad = self.resolve_paths(items)
+        if paths is None:
+            # 含空格的路径没加引号时，再按「相邻几段拼起来正好存在」试一次
+            paths = self._existing_paths(" ".join(items))
+        if paths is None:
+            self.status = "路径不存在：%s" % bad
+            return
+        if not paths:
+            self.status = "没有识别到路径"
+            return
+        if head:
+            self._bg("发送中 ...", self._send_text_and_paths, head, target, paths, cur.proto)
+        else:
+            self._bg("传输中 ...", self.node.send_paths, target, paths, cur.proto)
+
+    def _send_text_and_paths(self, text, target, paths, proto):
+        """文字和多文件一起发：先发文字，再把所有文件/文件夹一次性发过去。"""
+        self.node.send_text(target, text, proto)
+        self.node.send_paths(target, paths, proto)
+
+    @staticmethod
+    def resolve_paths(items):
+        """把路径字符串转成绝对路径；返回 (列表, 不存在的那个)；不存在时列表为 None。"""
+        paths = []
+        for item in items:
+            p = os.path.abspath(os.path.expanduser(item))
+            if not os.path.exists(p):
+                return None, p
+            if p not in paths:
+                paths.append(p)
+        return paths, ""
 
     def send_paths_arg(self, raw, cur):
         if not raw:
             self.status = "用法：@文件或文件夹路径（多个用空格分隔，含空格请加引号）"
             return
-        paths = []
-        for item in split_paths_arg(raw):
-            p = os.path.abspath(os.path.expanduser(item))
-            if not os.path.exists(p):
-                self.status = "路径不存在：%s" % p
-                return
-            paths.append(p)
+        paths, bad = self.resolve_paths(split_paths_arg(raw))
+        if paths is None:
+            self.status = "路径不存在：%s" % bad
+            return
         if not paths:
             self.status = "没有识别到路径"
             return
         target = "%s:%d" % (cur.ip, cur.port)
         self._bg("传输中 ...", self.node.send_paths, target, paths, cur.proto)
+
+    # ---------------- 拖拽 / 粘贴进来的文件路径 ----------------
+
+    _DROP_MIN_CHARS = 6      # 一次读到这么多字符才像“拖/粘进来一段路径”
+
+    def feed_keys(self, keys):
+        """把一次读到的按键喂给界面，顺便识别拖进来的文件路径。
+
+        终端里把文件拖进来，其实就是往里“粘贴”了一段路径文本
+        （含空格时通常带引号）。这里先攒一小会儿，确认整段确实是磁盘上
+        存在的路径，就自动在前面补上 @，多个文件自动变成多路径。
+        """
+        if self.quit or not keys:
+            return
+        printable = all(len(k) == 1 and k.isprintable() for k in keys)
+        if (self.picker is None and printable
+                and (self._drop_chars or len(keys) >= self._DROP_MIN_CHARS)):
+            # 长路径可能被拆成几批，先攒着，等这一阵字符停下来再判断
+            self._drop_chars.extend(keys)
+            self._drop_deadline = time.time() + 0.3
+            return
+        if self._drop_chars:
+            self._flush_drop()
+        for k in keys:
+            self.handle_key(k)
+
+    def tick_drop(self):
+        """攒了一段时间没有后续字符：把攒下的内容落地。"""
+        if self._drop_chars and time.time() >= self._drop_deadline:
+            self._flush_drop()
+
+    def _flush_drop(self):
+        chars = self._drop_chars
+        self._drop_chars = []
+        self._drop_deadline = 0.0
+        if not chars:
+            return
+        paths = self._existing_paths("".join(chars))
+        if paths:
+            self.insert_paths(paths)
+            return
+        for ch in chars:          # 只是普通粘贴：原样插到光标处
+            self.input.insert(self.cursor, ch)
+            self.cursor += 1
+        self.dirty = True
+
+    @staticmethod
+    def _existing_paths(text):
+        """整段是不是「一个或多个真实存在的路径」；是则返回绝对路径列表。
+
+        拖拽时有的终端给带空格的路径加引号，有的不加，所以这里允许
+        「把相邻几段拼起来正好是磁盘上的路径」（从长到短依次尝试）。
+        """
+        text = (text or "").strip()
+        if not text:
+            return None
+        whole = os.path.abspath(os.path.expanduser(text.strip('"').strip("'")))
+        if os.path.exists(whole):
+            return [whole]
+        tokens = split_paths_arg(text)
+        if not tokens:
+            return None
+        paths = []
+        i = 0
+        while i < len(tokens):
+            hit = None
+            for j in range(len(tokens), i, -1):
+                cand = os.path.abspath(os.path.expanduser(" ".join(tokens[i:j])))
+                if os.path.exists(cand):
+                    hit = (cand, j)
+                    break
+            if hit is None:
+                return None
+            if hit[0] not in paths:
+                paths.append(hit[0])
+            i = hit[1]
+        return paths
+
+    def insert_paths(self, paths):
+        """把识别到的路径插进输入行，并自动补上 @（多个文件一起发）。"""
+        blob = " ".join(quote_path_arg(p) for p in paths)
+        cur = "".join(self.input)
+        if not cur.strip():
+            self.input = list("@" + blob)
+        else:
+            sep = "" if cur.endswith((" ", "\t")) else " "
+            if cur.rstrip().startswith("@") or cur.rstrip().endswith("@"):
+                self.input = list(cur + sep + blob)
+            else:
+                self.input = list(cur + sep + "@" + blob)
+        self.cursor = len(self.input)
+        self.status = "已加入 %d 个路径，Enter 发送" % len(paths)
+        self.dirty = True
 
     def handle_key(self, key):
         cur = self.current()
@@ -4249,8 +4466,8 @@ class Tui(object):
                     pass
                 self.refresh_peers()
                 self.ensure_loaded(self.current())
-                for k in self.keys.read(0.05):
-                    self.handle_key(k)
+                self.feed_keys(self.keys.read(0.05))
+                self.tick_drop()
                 size = shutil.get_terminal_size((80, 24))
                 if (size.columns, size.lines) != self._last_size:
                     sys.stdout.write("\x1b[2J")
@@ -4409,6 +4626,58 @@ def cmd_selftest(cfg, args):
         hello = ident.hello_v2("192.168.1.2", 39901)
         assert len(hello.split(" ")) == 6, hello
 
+    def t_merge():
+        node = Node(deep_merge(DEFAULT_CONFIG, {"history": {"enabled": False}}), silent)
+        try:
+            v1 = node._register_v1_peer("合并测试", "h1", "02:00:00:00:00:aa",
+                                        "Linux", "10.0.0.7")
+            v2 = node._register_v2_peer("uuid-merge", "10.0.0.7", name="合并测试",
+                                        platform="Linux", port=39901)
+            peers = node.peers()
+            assert len(peers) == 1, [str(p) for p in peers]
+            assert peers[0].proto == "v2", peers[0].proto
+            assert node.canonical_peer(v1) is v2
+            assert len(node.group_members(v1)) == 2
+            assert [m.proto for m in node._candidates(v2)] == ["v2", "v1"]
+            assert node.resolve("合并测试").proto == "v2"
+            assert node.resolve("合并测试", "v1").proto == "v1"
+            assert len(node.all_peers()) == 2, "原始表应保留两条"
+            node._remove_peer("v1", "02:00:00:00:00:aa")
+            assert [p.label() for p in node.peers()] == ["合并测试"]
+            for p in node.all_peers():
+                p.last_seen = 0.0
+            node._expire_peers()
+            assert node.peers() == [], "过期后应清空"
+        finally:
+            node.stop()
+
+    def t_input_paths():
+        d = tempfile.mkdtemp(prefix="chuanshu_paths_")
+        try:
+            f1 = os.path.join(d, "报告.txt")
+            f2 = os.path.join(d, "my file.pdf")
+            for p in (f1, f2):
+                with open(p, "w") as f:
+                    f.write("x")
+            head, items = split_text_paths("@" + f1)
+            assert head == "" and items == [f1], (head, items)
+            head, items = split_text_paths("你好 @" + f1 + ' @"' + f2 + '"')
+            assert head == "你好" and items == [f1, f2], (head, items)
+            head, items = split_text_paths("mail me@x.com")
+            assert head == "mail me@x.com" and items == [], (head, items)
+            # 拖拽进来的路径（含空格且没加引号）也要能拼出来
+            assert Tui._existing_paths(f1 + " " + f2) == [f1, f2]
+            assert Tui._existing_paths("这不是路径") is None
+            ui = object.__new__(Tui)
+            ui.input, ui.cursor, ui.status, ui.dirty = [], 0, "", False
+            ui.insert_paths([f1, f2])
+            line = "".join(ui.input)
+            assert line.startswith("@"), line
+            head, items = split_text_paths(line)
+            assert head == "" and items == [f1, f2], (line, items)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
     check("v1 文本帧编码", t_v1_frame)
     check("v1 文件头编码", t_v1_header)
     check("v2 数据包编解码", t_v2_packet)
@@ -4416,6 +4685,8 @@ def cmd_selftest(cfg, args):
     check("文件名与路径清洗", t_sanitize)
     check("中文宽度/折行", t_display)
     check("身份签名格式", t_identity)
+    check("两代协议好友合并（v2 优先）", t_merge)
+    check("拖入路径自动加 @（多文件）", t_input_paths)
 
     # ---------------- 端到端 ----------------
     tmp = tempfile.mkdtemp(prefix="chuanshu_selftest_")
