@@ -48,6 +48,7 @@ import random
 import re
 import shutil
 import socket
+import sqlite3
 import sys
 import tarfile
 import tempfile
@@ -403,6 +404,11 @@ DEFAULT_CONFIG = {
         "max_mb": 2,            # 单个日志文件上限（MB），0 = 不轮转
         "backup_count": 3,      # 保留几个历史日志（chuanshu.log.1 …）
     },
+    "history": {
+        "enabled": True,        # 是否把聊天/文件记录保存到本地 SQLite
+        "db": "",               # 留空 = ~/.config/chuanshu/history.db
+        "max_rows": 50000,      # 最多保留多少条记录，超出删除最旧的
+    },
 }
 
 
@@ -686,6 +692,7 @@ class Console(object):
         self._lock = threading.Lock()
         self.quiet = False
         self.sink = sink   # TUI 模式下把所有输出转成事件
+        self.recorder = None   # 聊天记录落库回调（可选）
 
     def _to_sink(self, ev):
         if not self.sink:
@@ -744,7 +751,12 @@ class Console(object):
         self.write(text)
 
     def event(self, ev: dict):
-        """打印一个来自网络的事件。"""
+        """打印一个来自网络的事件（同时写入本地聊天记录）。"""
+        if self.recorder is not None:
+            try:
+                self.recorder(ev)
+            except Exception as e:
+                LOG.debug("记录事件失败: %s", e)
         if self._to_sink(ev):
             return
         t = ev.get("type")
@@ -791,6 +803,177 @@ class Console(object):
             self.warn(ev.get("text", ""))
         else:
             self.write(ts + " " + str(ev))
+
+
+class HistoryDB(object):
+    """本地聊天 / 文件记录（SQLite）。
+
+    表结构：
+        messages(id, proto, peer_key, peer_name, direction, kind,
+                 content, file_name, file_path, file_size, ts)
+        peers(proto, peer_key, name, host, platform, ip, port, last_ts)
+
+    direction: in / out；kind: text / file / error
+    """
+
+    SCHEMA = """
+    CREATE TABLE IF NOT EXISTS messages (
+        id        INTEGER PRIMARY KEY AUTOINCREMENT,
+        proto     TEXT NOT NULL,
+        peer_key  TEXT NOT NULL,
+        peer_name TEXT,
+        direction TEXT NOT NULL,
+        kind      TEXT NOT NULL,
+        content   TEXT,
+        file_name TEXT,
+        file_path TEXT,
+        file_size INTEGER DEFAULT 0,
+        ts        REAL NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_msg_peer ON messages(proto, peer_key, id);
+    CREATE TABLE IF NOT EXISTS peers (
+        proto     TEXT NOT NULL,
+        peer_key  TEXT NOT NULL,
+        name      TEXT,
+        host      TEXT,
+        platform  TEXT,
+        ip        TEXT,
+        port      INTEGER,
+        last_ts   REAL,
+        PRIMARY KEY (proto, peer_key)
+    );
+    """
+
+    def __init__(self, path, max_rows=50000):
+        self.path = os.path.abspath(path)
+        self.max_rows = max(0, int(max_rows or 0))
+        self._lock = threading.RLock()
+        self._since_prune = 0
+        ensure_dir(os.path.dirname(self.path))
+        self.conn = sqlite3.connect(self.path, check_same_thread=False, timeout=5)
+        self.conn.row_factory = sqlite3.Row
+        with self._lock:
+            self.conn.executescript(self.SCHEMA)
+            self.conn.commit()
+        self.prune()
+
+    # ---------------- 写入 ----------------
+
+    def add(self, peer, direction, kind, content=None, file_name=None,
+            file_path=None, file_size=0):
+        if peer is None:
+            return
+        try:
+            key = peer.key or ("ip:" + peer.ip)
+            ts = time.time()
+            with self._lock:
+                self.conn.execute(
+                    "INSERT INTO messages(proto, peer_key, peer_name, direction, kind,"
+                    " content, file_name, file_path, file_size, ts)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (peer.proto, key, peer.label(), direction, kind,
+                     content, file_name, file_path, int(file_size or 0), ts))
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO peers(proto, peer_key, name, host, platform,"
+                    " ip, port, last_ts) VALUES(?,?,?,?,?,?,?,?)",
+                    (peer.proto, key, peer.label(), peer.host or "", peer.platform or "",
+                     peer.ip or "", int(peer.port or 0), ts))
+                self.conn.commit()
+                self._since_prune += 1
+                if self._since_prune >= 200:
+                    self._prune_locked()
+        except sqlite3.Error as e:
+            LOG.warning("写聊天记录失败: %s", e)
+
+    def record_event(self, ev):
+        """把 Console.event 的事件落库（由 Node 挂到 Console.recorder 上）。"""
+        t = ev.get("type")
+        peer = ev.get("peer")
+        if peer is None:
+            return
+        if t == "msg":
+            self.add(peer, "in", "text", content=ev.get("text", ""))
+        elif t == "sent":
+            self.add(peer, "out", "text", content=ev.get("text", ""))
+        elif t == "file_end":
+            self.add(peer, "in", "file",
+                     file_name=ev.get("name", ""), file_path=ev.get("path", ""),
+                     file_size=ev.get("size", 0))
+        elif t == "sent_file":
+            self.add(peer, "out", "file",
+                     file_name=ev.get("name") or ev.get("desc", ""),
+                     file_path=ev.get("path", ""),
+                     file_size=ev.get("size", 0))
+        elif t == "file_error":
+            self.add(peer, "in", "error", content=ev.get("error", ""))
+
+    def _prune_locked(self):
+        self._since_prune = 0
+        if not self.max_rows:
+            return
+        try:
+            self.conn.execute(
+                "DELETE FROM messages WHERE id <= ("
+                " SELECT id FROM messages ORDER BY id DESC LIMIT 1 OFFSET ?)",
+                (self.max_rows,))
+            self.conn.commit()
+        except sqlite3.Error as e:
+            LOG.warning("清理聊天记录失败: %s", e)
+
+    def prune(self):
+        with self._lock:
+            self._prune_locked()
+
+    # ---------------- 读取 ----------------
+
+    def latest_id(self) -> int:
+        with self._lock:
+            row = self.conn.execute("SELECT COALESCE(MAX(id), 0) AS m FROM messages").fetchone()
+        return int(row["m"] or 0)
+
+    def recent(self, proto, key, limit=200, max_id=None):
+        sql = ("SELECT * FROM (SELECT * FROM messages WHERE proto=? AND peer_key=?"
+               + (" AND id<=?" if max_id else "")
+               + " ORDER BY id DESC LIMIT ?) ORDER BY id ASC")
+        args = [proto, key]
+        if max_id:
+            args.append(int(max_id))
+        args.append(int(limit))
+        with self._lock:
+            rows = self.conn.execute(sql, args).fetchall()
+        return [dict(r) for r in rows]
+
+    def peers(self):
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM peers ORDER BY last_ts DESC").fetchall()
+        return [dict(r) for r in rows]
+
+    def recent_all(self, limit=50, needle=""):
+        sql = "SELECT * FROM messages"
+        args = []
+        if needle:
+            sql += (" WHERE peer_name LIKE ? OR peer_key LIKE ?"
+                    " OR content LIKE ? OR file_name LIKE ?")
+            like = "%" + needle + "%"
+            args = [like, like, like, like]
+        sql += " ORDER BY id DESC LIMIT ?"
+        args.append(int(limit))
+        with self._lock:
+            rows = self.conn.execute(sql, args).fetchall()
+        return [dict(r) for r in rows]
+
+    def count(self) -> int:
+        with self._lock:
+            row = self.conn.execute("SELECT COUNT(*) AS c FROM messages").fetchone()
+        return int(row["c"] or 0)
+
+    def close(self):
+        with self._lock:
+            try:
+                self.conn.close()
+            except sqlite3.Error:
+                pass
 
 
 def setup_logging(level: str = "warning", logfile: str = "",
@@ -1154,7 +1337,8 @@ class V1Session(object):
 
         self._rx_files.append(path)
         self.node.console.event({"type": "file_end", "peer": self.peer,
-                                 "name": os.path.basename(path), "path": path})
+                                 "name": os.path.basename(path), "path": path,
+                                 "size": size})
         LOG.info("v1 收到文件 %s（%d 字节）-> %s", os.path.basename(path), size, path)
         LOG.debug("v1 文件接收完成 total=%d name=%s", total, path)
         await self._write(V1_END_ONEFILE)
@@ -1192,7 +1376,7 @@ class V1Session(object):
                                   self._rx_root_actual or self._rx_root)
             self.node.console.event({"type": "file_end", "peer": self.peer,
                                      "name": self._rx_root_actual or self._rx_root,
-                                     "path": target})
+                                     "path": target, "size": 0})
             LOG.info("v1 收到目录 %s -> %s", self._rx_root_actual or self._rx_root, target)
         self._rx_root = ""
         self._rx_root_actual = ""
@@ -1228,6 +1412,9 @@ class V1Session(object):
                     name = it[1].encode("utf-8")
                     await self._write(v1_dir_header(name))
                     await self._wait_ack("dir")
+                    if "/" not in it[1]:
+                        self.node.console.event({"type": "sent_file", "peer": self.peer,
+                                                 "name": it[1], "size": 0, "path": ""})
                 else:
                     _, rel, full, size = it
                     self._ack_event.clear()
@@ -1246,6 +1433,8 @@ class V1Session(object):
                     except OSError as e:
                         raise ProtErr("读取文件失败 %s: %s" % (full, e))
                     await self._wait_ack("file")
+                    self.node.console.event({"type": "sent_file", "peer": self.peer,
+                                             "name": rel, "size": size, "path": full})
             await self._write(V1_END)
 
     async def send_paths_or_files(self, paths):
@@ -1511,7 +1700,8 @@ class V2Session(object):
             self.node.console.event({"type": "file_error", "name": name, "error": str(e)})
             return
         self.node.console.event({"type": "file_end", "peer": self.peer,
-                                 "name": os.path.basename(final), "path": final})
+                                 "name": os.path.basename(final), "path": final,
+                                 "size": rx.get("written", 0)})
         LOG.info("v2 收到文件 %s（%d 字节）-> %s", os.path.basename(final),
                  rx.get("written", 0), final)
 
@@ -1536,7 +1726,7 @@ class V2Session(object):
                 pass
         for p in moved:
             self.node.console.event({"type": "file_end", "peer": self.peer,
-                                     "name": os.path.basename(p), "path": p})
+                                     "name": os.path.basename(p), "path": p, "size": 0})
             LOG.info("v2 收到目录 %s -> %s", os.path.basename(p), p)
 
     def _abort_rx(self):
@@ -1610,7 +1800,8 @@ class V2Session(object):
         name = arcname or os.path.basename(path)
         await self._send_stream(path, name, size, V2_MSG_FILE, "file")
         self.node.console.event({"type": "sent_file", "peer": self.peer,
-                                 "desc": "%s (%s)" % (name, human_size(size))})
+                                 "desc": "%s (%s)" % (name, human_size(size)),
+                                 "name": name, "size": size, "path": path})
 
     async def send_dir(self, path: str):
         path = os.path.abspath(os.path.expanduser(path)).rstrip("/\\")
@@ -1629,7 +1820,8 @@ class V2Session(object):
             size = os.path.getsize(tar_path)
             await self._send_stream(tar_path, base + ".tar.gz", size, V2_MSG_DIR, "dir")
             self.node.console.event({"type": "sent_file", "peer": self.peer,
-                                     "desc": "目录 %s (%s)" % (base, human_size(size))})
+                                     "desc": "目录 %s (%s)" % (base, human_size(size)),
+                                     "name": base, "size": size, "path": path})
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
 
@@ -1769,6 +1961,19 @@ class Node(object):
         self.advertise_ip = (local_ipv4s() or ["127.0.0.1"])[0]
         self._bcast_targets = broadcast_targets(self.broadcast_extra)
 
+        # 本地聊天记录（SQLite）
+        self.history = None
+        hist = self.cfg.get("history", {}) or {}
+        if hist.get("enabled", True):
+            try:
+                db_path = hist.get("db") or os.path.join(config_home(), "history.db")
+                self.history = HistoryDB(db_path, int(hist.get("max_rows", 50000) or 0))
+                self.console.recorder = self.history.record_event
+                LOG.info("聊天记录: %s", db_path)
+            except Exception as e:
+                LOG.warning("聊天记录初始化失败（不影响收发）: %s", e)
+                self.history = None
+
     # ---------------- 生命周期 ----------------
 
     def start(self):
@@ -1905,6 +2110,12 @@ class Node(object):
                 pass
         if self.thread:
             self.thread.join(timeout)
+        if self.history is not None:
+            try:
+                self.history.close()
+            except Exception:
+                pass
+            self.history = None
 
     # ---------------- 发现 ----------------
 
@@ -2246,6 +2457,8 @@ class Node(object):
             self._unicast_hello(peer)
             if not _valid_ipv4(peer.ip):
                 raise ProtErr("好友 %s 没有有效 IP" % peer.label())
+            if not peer.port:
+                raise ProtErr("好友 %s 当前不在线（只有历史记录），无法发送" % peer.label())
             LOG.info("连接 %s %s:%d", peer.proto, peer.ip, peer.port)
             try:
                 reader, writer = await asyncio.wait_for(
@@ -2507,6 +2720,7 @@ def make_console(cfg, no_color=False, sink=None):
 
 
 def cmd_discover(cfg, args):
+    cfg.setdefault("history", {})["enabled"] = False   # 扫描不需要写记录
     console = make_console(cfg, args.no_color)
     node = Node(cfg, console)
     node.start()
@@ -2632,6 +2846,41 @@ def cmd_info(cfg, args):
         return 0
     for k, v in info.items():
         console.raw("%s%s%s %s" % (console.c(pad_display(k, 16), "grey"), "", "", v))
+    return 0
+
+
+def cmd_history(cfg, args):
+    console = make_console(cfg, args.no_color)
+    hist_cfg = cfg.get("history", {}) or {}
+    db_path = hist_cfg.get("db") or os.path.join(config_home(), "history.db")
+    if not os.path.isfile(db_path):
+        console.warn("还没有聊天记录：%s" % db_path)
+        return 0
+    db = HistoryDB(db_path, int(hist_cfg.get("max_rows", 50000) or 0))
+    try:
+        rows = db.recent_all(limit=args.number, needle=args.peer or "")
+        if args.json:
+            sys.stdout.write(json.dumps(rows, ensure_ascii=False, indent=2) + "\n")
+            return 0
+        if not rows:
+            console.info("没有匹配的记录")
+            return 0
+        for r in reversed(rows):
+            ts = time.strftime("%m-%d %H:%M", time.localtime(r.get("ts") or 0))
+            who = "我" if r["direction"] == "out" else (r["peer_name"] or r["peer_key"])
+            if r["kind"] == "text":
+                body = r["content"] or ""
+            elif r["kind"] == "file":
+                body = ("已发送 " if r["direction"] == "out" else "已接收 ") + (r["file_name"] or "")
+                if r["file_path"]:
+                    body += " → " + r["file_path"]
+            else:
+                body = "错误：" + (r["content"] or "")
+            console.raw("%s  %s  %s" % (ts, pad_display(who, 14), body))
+        console.raw("")
+        console.info("共 %d 条，数据库：%s" % (len(rows), db_path))
+    finally:
+        db.close()
     return 0
 
 
@@ -3251,14 +3500,80 @@ class Tui(object):
         self.dirty = True
         self._last_size = (0, 0)
         self._last_draw = 0.0
+        # 本地聊天记录
+        self.history = getattr(self.node, "history", None)
+        self._db_peers = []
+        self._loaded = set()
+        self._history_max_id = self.history.latest_id() if self.history else 0
 
     # ---------------- 数据 ----------------
 
+    def load_history_peers(self):
+        """把数据库里出现过的联系人补进列表（离线也能翻记录）。"""
+        if not self.history:
+            return
+        try:
+            rows = self.history.peers()
+        except Exception as e:
+            LOG.debug("读取历史联系人失败: %s", e)
+            return
+        peers = []
+        for row in rows:
+            p = Peer(row["proto"], row["peer_key"],
+                     row["name"] or (row["peer_key"] or "")[:8],
+                     row["host"] or "", row["platform"] or "",
+                     row["ip"] or "", int(row["port"] or 0))
+            p.last_seen = 0.0     # 历史联系人按离线处理
+            p.timeout = 60
+            peers.append(p)
+        self._db_peers = peers
+        self.dirty = True
+
+    def ensure_loaded(self, peer):
+        """第一次切到某个好友时，从数据库把最近记录读进内存。"""
+        if not self.history or peer is None:
+            return
+        key = self.key_of(peer)
+        if key in self._loaded:
+            return
+        self._loaded.add(key)
+        try:
+            rows = self.history.recent(peer.proto, peer.key, limit=200,
+                                       max_id=self._history_max_id)
+        except Exception as e:
+            LOG.debug("读取聊天记录失败: %s", e)
+            return
+        if not rows:
+            return
+        items = []
+        for r in rows:
+            ts = time.strftime("%H:%M:%S", time.localtime(r.get("ts") or 0))
+            if r["kind"] == "text":
+                who = "我" if r["direction"] == "out" else (r["peer_name"] or peer.label())
+                items.append({"t": ts, "who": who, "text": r["content"] or "", "kind": "msg"})
+            elif r["kind"] == "file":
+                if r["direction"] == "out":
+                    text = "已发送 %s" % (r["file_name"] or "")
+                else:
+                    text = "已接收 %s → %s" % (r["file_name"] or "", r["file_path"] or "")
+                items.append({"t": ts, "who": "", "text": text, "kind": "sys"})
+            else:
+                items.append({"t": ts, "who": "", "text": r["content"] or "", "kind": "err"})
+        self.msgs[key] = items + self.msgs.get(key, [])
+
     def refresh_peers(self):
         old = [(p.proto, p.key) for p in self.peers]
-        self.peers = self.node.peers()
-        new = [(p.proto, p.key) for p in self.peers]
-        if old != new:
+        merged = {}
+        for p in self.node.peers():
+            merged[self.key_of(p)] = p
+        for p in self._db_peers:
+            k = self.key_of(p)
+            if k not in merged:
+                merged[k] = p
+        peers = list(merged.values())
+        peers.sort(key=lambda p: (not p.online, p.name.lower(), p.ip))
+        self.peers = peers
+        if old != [(p.proto, p.key) for p in peers]:
             self.dirty = True
         if self.sel >= len(self.peers):
             self.sel = max(0, len(self.peers) - 1)
@@ -3655,6 +3970,7 @@ class Tui(object):
     def run(self):
         self.console.sink = self.events.put
         self.node.start()
+        self.load_history_peers()
         self.refresh_peers()
         if self.node.unavailable:
             self.status = "端口被占用：%s（本机传书在运行？）" % "、".join(self.node.unavailable)
@@ -3666,6 +3982,7 @@ class Tui(object):
                 if self.drain_events():
                     pass
                 self.refresh_peers()
+                self.ensure_loaded(self.current())
                 for k in self.keys.read(0.05):
                     self.handle_key(k)
                 size = shutil.get_terminal_size((80, 24))
@@ -3849,6 +4166,7 @@ def cmd_selftest(cfg, args):
                     "peer_timeout": 600, "announce": False, "broadcast_addresses": []},
         "receive": {"dir": os.path.join(tmp, "a")},
         "transfer": {"packet_delay_ms": 0, "ack_timeout": 20, "connect_timeout": 5},
+        "history": {"enabled": False},
     }), silent)
     pb = Node(deep_merge(DEFAULT_CONFIG, {
         "identity": {"name": "自检接收端", "host": "selftest-b", "platform": "Linux",
@@ -3859,6 +4177,7 @@ def cmd_selftest(cfg, args):
                     "peer_timeout": 600, "announce": False, "broadcast_addresses": []},
         "receive": {"dir": os.path.join(tmp, "b")},
         "transfer": {"packet_delay_ms": 0, "ack_timeout": 20, "connect_timeout": 5},
+        "history": {"enabled": False},
     }), silent)
     got_msgs = []
     pb.on_event = lambda ev: got_msgs.append(ev) if ev.get("type") == "msg" else None
@@ -4040,6 +4359,11 @@ def build_parser():
     i = sub.add_parser("info", help="显示本机身份、端口与目录")
     i.add_argument("--json", action="store_true")
 
+    h = sub.add_parser("history", help="查看本地聊天/文件记录")
+    h.add_argument("-n", "--number", type=int, default=30, help="显示条数")
+    h.add_argument("--peer", default="", help="按好友名/内容过滤")
+    h.add_argument("--json", action="store_true")
+
     sub.add_parser("selftest", help="运行内置自检")
     return p
 
@@ -4082,6 +4406,7 @@ def main(argv=None):
         "tui": cmd_tui,
         "chat": cmd_chat,
         "info": cmd_info,
+        "history": cmd_history,
         "selftest": cmd_selftest,
     }
     fn = handlers.get(args.cmd)

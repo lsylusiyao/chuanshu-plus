@@ -93,6 +93,18 @@
         "chunk_size": 65536
     },
 
+    "history": {
+        // 是否把聊天消息和收发文件记录保存到本地 SQLite
+        "enabled": true,
+
+        // 数据库路径，留空 = ~/.config/chuanshu/history.db
+        // Windows 为 %APPDATA%\chuanshu\history.db
+        "db": "",
+
+        // 最多保留多少条记录；超出后自动删除最旧的
+        "max_rows": 50000
+    },
+
     "ui": {
         "color": true,
         "time_format": "%H:%M:%S",

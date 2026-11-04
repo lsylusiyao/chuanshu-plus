@@ -232,6 +232,25 @@ uuid:xxx\r\n type:0\r\n body_size:123\r\n [file_stat:...] [file_type:...]
 | `log.file` | 空 | 日志文件，空=输出到 stderr；TUI 模式自动写 `~/.config/chuanshu/chuanshu.log` |
 | `log.max_mb` | 2 | 单个日志文件上限（MB），超过就轮转成 `.1`/`.2`…；0=不轮转 |
 | `log.backup_count` | 3 | 保留几个历史日志，总占用约 `max_mb × (backup_count+1)` |
+| `history.enabled` | true | 是否把聊天/文件记录存到本地 SQLite |
+| `history.db` | 空 | 数据库路径，空=`~/.config/chuanshu/history.db` |
+| `history.max_rows` | 50000 | 最多保留多少条记录，超出删最旧的 |
+
+### 聊天记录
+
+- 收发的**文本消息**和**文件/文件夹收发记录**都会写进 SQLite（`history.db`），关掉程序也不丢。
+- TUI 启动时会把历史联系人补进好友列表（**离线也显示**，灰色），切过去就能看到之前的聊天和文件记录；
+  最近 200 条从数据库读入，之后的新消息实时追加。
+- 命令行查看：
+
+```bash
+chuanshu.py history              # 最近 30 条
+chuanshu.py history -n 100       # 最近 100 条
+chuanshu.py history --peer 张三   # 按好友名/内容过滤
+chuanshu.py history --json       # 给脚本用
+```
+
+- 记录只保存在本机，不会上传；不想要就把 `history.enabled` 设为 `false`。
 
 状态文件（自动生成的 MAC/UUID）在 `~/.config/chuanshu/state.json`
 （Windows 为 `%APPDATA%\chuanshu\state.json`）。
@@ -250,6 +269,7 @@ sendfile  -t 好友 路径...            发文件/文件夹
 serve     [-d 目录] [--duration 秒]   常驻接收
 chat      [-d 目录]                 行式交互（脚本友好）
 info      [--json]                  显示身份、端口、目录
+history   [-n 条数] [--peer 关键字] [--json]   查看本地聊天/文件记录
 selftest                            内置自检
 ```
 
