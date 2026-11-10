@@ -676,7 +676,8 @@ class Peer(object):
     """一个局域网内的传书好友。"""
 
     __slots__ = ("proto", "key", "name", "host", "platform", "ip", "port",
-                 "last_seen", "mac", "uuid", "advertised_ip", "timeout")
+                 "last_seen", "mac", "uuid", "advertised_ip", "timeout",
+                 "ips", "group")
 
     def __init__(self, proto, key, name="", host="", platform="", ip="", port=0,
                  mac="", uuid_str=""):
@@ -692,9 +693,23 @@ class Peer(object):
         self.uuid = uuid_str
         self.advertised_ip = ip
         self.timeout = 60.0
+        # 同一台机器可能有多块网卡（有线 / 无线 / 虚拟网卡 / VPN），
+        # 广播会从不同网卡发出来，源 IP 各不相同。这里记住它出现过的
+        # 全部地址（ip -> 最后出现时间），对外仍然只显示一个最可能
+        # 连得通的那个，不会因为换个网卡就多出一个会话。
+        self.ips = {ip: self.last_seen} if ip else {}
+        # 会话归并键，由 assign_groups() 统一计算（None = 还没算过）
+        self.group = None
 
     def touch(self):
         self.last_seen = time.time()
+
+    def ip_list(self) -> list:
+        """出现过的全部 IPv4 地址（最近的在前）。"""
+        if isinstance(self.ips, dict):
+            items = sorted(self.ips.items(), key=lambda kv: -kv[1])
+            return [ip for ip, _ in items if ip]
+        return [ip for ip in (self.ips or []) if ip]
 
     @property
     def online(self) -> bool:
@@ -716,9 +731,20 @@ class Peer(object):
 # ---------------------------------------------------------------------------
 # 好友身份归并
 #
-# 同一台机器可能同时开着两代协议（v1 的 9695/9696 与 v2 的 39900/39901），
-# 或者我们自己的程序两个协议都启用，于是同一用户在好友列表里会出现两条。
-# 这里统一按「昵称 + IP」归并成一个人，并优先使用版本更高的协议（v2 > v1）。
+# 同一个人可能被我们看成好几条记录，原因有：
+#   * 同一台机器同时开着两代协议（v1 的 9695/9696 与 v2 的 39900/39901）；
+#   * 同一台机器有多块网卡（有线 / 无线 / 虚拟网卡 / VPN），广播从不同
+#     网卡发出来，源 IP 不一样，甚至两代协议各从一个网卡发。
+# 这些记录在好友列表里会变成「多个会话 + 多个 IP」，但实际只是一个人，
+# 而且通常只有一个地址能连得通。
+#
+# 这里用并查集把它们归并成一个人，依据从强到弱：
+#   1. 同一代协议里 key 相同（v1 的 MAC / v2 的 UUID）—— 必然是同一台机器；
+#   2. 出现过相同的 IP 地址 —— 同一个网络出口；
+#   3. 两代协议昵称相同、平台不冲突，且这个昵称在两代里都唯一。
+#
+# 归并后的会话标识取「组里最早出现的那条记录」，所以后到的 v2 不会把
+# 已经存在的 v1 会话拆开，聊天记录始终落在同一个会话里。
 # ---------------------------------------------------------------------------
 
 PROTO_RANK = {"v1": 1, "v2": 2}
@@ -729,8 +755,103 @@ def proto_rank(proto) -> int:
     return PROTO_RANK.get(proto or "", 0)
 
 
+class PeerGroups(object):
+    """把同一个人的多条记录（多协议 / 多网卡 / 多 IP）归并成一条。"""
+
+    def __init__(self):
+        self._parent = {}
+        self._born = {}
+        self._seq = 0
+
+    @staticmethod
+    def stable(peer) -> tuple:
+        return (peer.proto or "", peer.key or "")
+
+    # ---- 并查集 ----
+
+    def _ensure(self, sid):
+        if sid not in self._parent:
+            self._parent[sid] = sid
+            self._seq += 1
+            self._born[sid] = self._seq
+        return sid
+
+    def find(self, sid):
+        path = []
+        while self._parent.get(sid, sid) != sid:
+            path.append(sid)
+            sid = self._parent[sid]
+        for x in path:
+            self._parent[x] = sid
+        return sid
+
+    def _union(self, a, b):
+        ra, rb = self.find(a), self.find(b)
+        if ra == rb:
+            return ra
+        # 谁先出现谁当根：会话身份因此不会因为新条目而改变
+        if self._born.get(ra, 0) > self._born.get(rb, 0):
+            ra, rb = rb, ra
+        self._parent[rb] = ra
+        return ra
+
+    def group(self, sid) -> tuple:
+        return ("person", self.find(sid))
+
+    # ---- 归并 ----
+
+    def assign(self, peers) -> None:
+        """给一批 Peer 打上 .group（同一个人的记录 group 相同）。"""
+        for p in peers:
+            self._ensure(self.stable(p))
+
+        # 1) 出现过相同 IP 的，归成一个人
+        by_ip = {}
+        for p in peers:
+            sid = self.stable(p)
+            for ip in p.ip_list():
+                other = by_ip.setdefault(ip, sid)
+                if other != sid:
+                    self._union(other, sid)
+
+        # 2) 两代协议昵称相同、平台不冲突：同一个人换了协议
+        by_name = {}
+        for p in peers:
+            name = (p.name or "").strip().lower()
+            if name:
+                by_name.setdefault(name, []).append(p)
+        for name, items in by_name.items():
+            groups = []
+            for p in items:
+                sid = self.stable(p)
+                if sid not in groups:
+                    groups.append(sid)
+            if len(groups) != 2:
+                # 同名但多于两代/两台机器：不敢猜，宁可不合并
+                continue
+            first = next(p for p in items if self.stable(p) == groups[0])
+            second = next(p for p in items if self.stable(p) == groups[1])
+            if first.proto == second.proto:
+                continue
+            pa = (first.platform or "").strip().lower()
+            pb = (second.platform or "").strip().lower()
+            if pa and pb and pa != pb:
+                continue
+            self._union(groups[0], groups[1])
+
+        for p in peers:
+            p.group = self.group(self.stable(p))
+
+
 def peer_identity(peer) -> tuple:
-    """会话身份：昵称 + IP。同一个人在两代协议下算同一个会话。"""
+    """会话身份：同一个人的多协议 / 多网卡记录返回同一个值。"""
+    group = getattr(peer, "group", None)
+    if group:
+        return group
+    proto = getattr(peer, "proto", "") or ""
+    key = getattr(peer, "key", "") or ""
+    if key and proto:
+        return ("person", proto, key)
     name = (getattr(peer, "name", "") or "").strip().lower()
     ip = (getattr(peer, "ip", "") or "").strip()
     if name and ip:
@@ -739,7 +860,7 @@ def peer_identity(peer) -> tuple:
         return ("ip", ip)
     if name:
         return ("name", name)
-    return ("key", getattr(peer, "proto", "") or "", getattr(peer, "key", "") or "")
+    return ("key", proto, key)
 
 
 def same_identity(a, b) -> bool:
@@ -2056,6 +2177,10 @@ class Node(object):
         self._stop_event = None
         self._peers = {}
         self._peer_lock = threading.RLock()
+        # 同一个人的多条记录（多协议 / 多网卡 / 多 IP）归并成同一条会话
+        self.groups = PeerGroups()
+        # 只出现在聊天记录里的历史好友（离线也显示，并参与归并）
+        self._known_peers = []
         self._sessions = {}
         self._peer_locks = {}
         self._udp = {}
@@ -2416,10 +2541,11 @@ class Node(object):
                 if now - p.last_seen > self.peer_timeout:
                     self._peers.pop(key, None)
                     gone.append(p)
+            self._rebuild_groups_locked()
             alive = set(peer_identity(q) for q in self._peers.values())
         for p in gone:
             if peer_identity(p) in alive:
-                # 同一好友的另一代协议还在广播，不算下线
+                # 同一好友的另一代协议 / 另一块网卡还在广播，不算下线
                 continue
             if self.console:
                 self.console.event({"type": "peer_bye", "peer": p})
@@ -2430,7 +2556,7 @@ class Node(object):
         key = ("v1", mac)
         is_new = False
         with self._peer_lock:
-            # v1 的签名里一定有昵称：顺手把同一 IP 上的占位昵称改成真名，
+            # v1 的签名里一定有昵称：顺手把同一台机器上的占位昵称改成真名，
             # 否则 v1/v2 两条记录的名字对不上，就归并不了。
             self._adopt_real_name_locked(ip, name)
             p = self._peers.get(key)
@@ -2447,9 +2573,9 @@ class Node(object):
                     p.host = host
                 if platform:
                     p.platform = platform
-                if ip:
-                    p.ip = ip
+                self._remember_ip_locked(p, ip)
                 p.touch()
+            self._rebuild_groups_locked()
         if is_new and self.console:
             # 同一个人可能先被 v1 发现，这里只提示合并后的那一条
             self._emit_peer_new(p)
@@ -2479,17 +2605,17 @@ class Node(object):
                     self._adopt_real_name_locked(ip, name)
                 if platform:
                     p.platform = platform
-                if ip:
-                    p.ip = ip
                 if port:
                     p.port = port
+                self._remember_ip_locked(p, ip)
                 p.touch()
+            self._rebuild_groups_locked()
         if is_new and self.console:
             self._emit_peer_new(p)
         return p
 
     def _emit_peer_new(self, p):
-        """只在「这个人第一次上线」时提示；换个协议再来一次不算新好友。"""
+        """只在「这个人第一次上线」时提示；换个协议/换块网卡再来不算新好友。"""
         with self._peer_lock:
             dup = any(q is not p and peer_identity(q) == peer_identity(p)
                       for q in self._peers.values())
@@ -2500,6 +2626,7 @@ class Node(object):
     def _remove_peer(self, proto, key):
         with self._peer_lock:
             p = self._peers.pop((proto, key), None)
+            self._rebuild_groups_locked()
             still = bool(p) and any(peer_identity(q) == peer_identity(p)
                                     for q in self._peers.values())
         if p and not still and self.console:
@@ -2509,27 +2636,97 @@ class Node(object):
 
     _PLACEHOLDER_PREFIX = "未知设备 "
 
+    def _known_locked(self) -> list:
+        """实时好友 + 只出现在聊天记录里的历史好友（用于归并与会话）。"""
+        return list(self._peers.values()) + list(self._known_peers)
+
+    def _peer_has_ip_locked(self, p, ip) -> bool:
+        """这个地址是不是这台机器的（含它报过的所有网卡地址）。"""
+        if not ip:
+            return False
+        if p.ip == ip:
+            return True
+        return ip in p.ip_list()
+
+    def _remember_ip_locked(self, p, ip):
+        """记下这台机器出现过的地址，并挑一个最可能连得通的当主地址。"""
+        if not ip:
+            return
+        now = time.time()
+        if not isinstance(p.ips, dict):
+            p.ips = {}
+        p.ips[ip] = now
+        if len(p.ips) > 16:                     # 防止长期运行后无限增长
+            keep = sorted(p.ips.items(), key=lambda kv: -kv[1])[:16]
+            p.ips = dict(keep)
+        p.advertised_ip = ip
+        p.ip = self._pick_ip_locked(p)
+
+    @staticmethod
+    def _same_subnet(ip, local) -> bool:
+        a, b = ip.split("."), local.split(".")
+        return len(a) == 4 and len(b) == 4 and a[:3] == b[:3]
+
+    def _pick_ip_locked(self, p) -> str:
+        """多块网卡的机器会报好几个 IP，但通常只有一个连得通。
+
+        排序依据：和我同网段的最可能通（广播本来也只在同网段传），
+        其次是最近一次出现的；主地址变了也不要紧 —— 连不上时
+        `_candidates()` 会按顺序再试别的地址。
+        """
+        ips = p.ip_list()
+        if not ips:
+            return p.ip
+        local = local_ipv4s()
+        seen = p.ips if isinstance(p.ips, dict) else {}
+        order = {ip: i for i, ip in enumerate(ips)}   # 0 = 最近出现
+
+        def score(ip):
+            same = any(self._same_subnet(ip, l) for l in local)
+            return (0 if same else 1, order.get(ip, 99), -seen.get(ip, 0.0))
+
+        try:
+            return min(ips, key=score)
+        except Exception:
+            return ips[0]
+
+    def _rebuild_groups_locked(self):
+        """重新计算「人」的归并关系（多协议 / 多网卡 / 多 IP → 同一个会话）。"""
+        self.groups.assign(self._known_locked())
+
+    def register_known_peers(self, peers) -> None:
+        """登记只存在于聊天记录里的历史好友，让它们和实时好友归并到一起。"""
+        with self._peer_lock:
+            known = []
+            for p in peers or []:
+                if not any((q.proto, q.key) == (p.proto, p.key) for q in known):
+                    known.append(p)
+            self._known_peers = known
+            self._rebuild_groups_locked()
+
     def _guess_name_locked(self, ip) -> str:
-        """同一 IP 上已经知道的昵称（v2 的对端连接首包里没有昵称）。"""
+        """同一台机器上已经知道的昵称（v2 的对端连接首包里没有昵称）。"""
         if not ip:
             return ""
-        for q in self._peers.values():
-            if q.ip == ip and q.name and not q.name.startswith(self._PLACEHOLDER_PREFIX):
+        for q in self._known_locked():
+            if ip in q.ip_list() and q.name and \
+                    not q.name.startswith(self._PLACEHOLDER_PREFIX):
                 return q.name
         return ""
 
     def _adopt_real_name_locked(self, ip, name):
-        """把同一 IP 上的占位昵称换成真名，让 v1/v2 两条记录能归并成一条。"""
+        """把同一台机器上的占位昵称换成真名，让两条记录能归并成一条。"""
         if not ip or not name:
             return
-        for q in self._peers.values():
-            if q.ip == ip and (not q.name or q.name.startswith(self._PLACEHOLDER_PREFIX)):
+        for q in self._known_locked():
+            if ip in q.ip_list() and (not q.name or
+                                      q.name.startswith(self._PLACEHOLDER_PREFIX)):
                 q.name = name
 
     def _group_locked(self, peer) -> list:
-        """同一个人在两代协议下的全部条目：在线优先 → 高协议优先 → 最新优先。"""
+        """同一个人的全部条目（多协议 / 多网卡）：在线优先 → 高协议优先 → 最新优先。"""
         ident = peer_identity(peer)
-        members = [q for q in self._peers.values() if peer_identity(q) == ident]
+        members = [q for q in self._known_locked() if peer_identity(q) == ident]
         if not any((q.proto, q.key) == (peer.proto, peer.key) for q in members):
             members.append(peer)
         members.sort(key=prefer_peer_key)
@@ -2546,17 +2743,21 @@ class Node(object):
         """把任一条目映射成合并后的好友对象。
 
         事件（收到消息/文件）里带的是各自的协议条目，统一映射到这一条，
-        这样同一个人的 v1/v2 消息都落进同一个会话、同一条聊天记录。
+        这样同一个人的各协议、各网卡消息都落进同一个会话、同一条聊天记录。
         """
         if peer is None:
             return None
         with self._peer_lock:
             group = self._group_locked(peer)
+        for q in group:
+            if q.online:
+                return q
         return group[0] if group else peer
 
     def peers(self) -> list:
-        """好友列表：同一个人只出现一次（优先 v2）。"""
+        """好友列表：同一个人只出现一次（在线优先，其次高协议）。"""
         with self._peer_lock:
+            self._rebuild_groups_locked()
             items = []
             seen = set()
             for p in sorted(self._peers.values(), key=prefer_peer_key):
@@ -2564,6 +2765,13 @@ class Node(object):
                 if ident in seen:
                     continue
                 seen.add(ident)
+                if not p.online:
+                    # 同一台机器的另一块网卡 / 另一代协议还在广播时，
+                    # 这一条虽然过期了，但这个人其实是上线的
+                    live = [q for q in self._peers.values()
+                            if q is not p and peer_identity(q) == ident and q.online]
+                    if live:
+                        continue
                 items.append(p)
         items.sort(key=lambda p: (not p.online, p.name.lower(), p.ip))
         return items
@@ -2590,16 +2798,24 @@ class Node(object):
         if m:
             ip = m.group(1)
             explicit_port = int(m.group(2) or 0)
-            matches = [p for p in peers if p.ip == ip]
+            # 同一台机器可能报过多个地址（多网卡），其中任意一个都算找到它；
+            # 归并成一条之后，显示的 IP 不一定是用户输入的那个。
+            pool = [p for p in self.all_peers()
+                    if proto not in ("v1", "v2") or p.proto == proto]
+            matches = [p for p in pool if self._peer_has_ip_locked(p, ip)]
             if matches:
                 # 已经发现过这个 IP 就复用同一个好友对象，
                 # 否则事件的 key 会变成 "ip:x.x.x.x"，聊天记录就记不到好友名下。
                 matches.sort(key=lambda p: p.last_seen, reverse=True)
-                base = matches[0]
-                if explicit_port and explicit_port != base.port:
+                # 显式指定协议时不能跳去归并后的首选条目，否则 v1 会被换成 v2
+                base = matches[0] if proto in ("v1", "v2") else \
+                    self.canonical_peer(matches[0])
+                if (explicit_port and explicit_port != base.port) or ip != base.ip:
                     chosen = Peer(base.proto, base.key, base.name, base.host,
-                                  base.platform, base.ip, explicit_port,
+                                  base.platform, ip, explicit_port or base.port,
                                   base.mac, base.uuid)
+                    chosen.ips = dict(base.ips) if isinstance(base.ips, dict) else {}
+                    chosen.group = base.group
                 else:
                     chosen = base
             else:
@@ -2625,8 +2841,11 @@ class Node(object):
         if proto in ("v1", "v2") and chosen.proto != proto:
             # 对方端口用协议标准端口（本机配置的端口只影响自己监听）
             default_port = V1_TCP_PORT if proto == "v1" else V2_TCP_PORT
-            chosen = Peer(proto, chosen.key, chosen.name, chosen.host, chosen.platform,
-                          chosen.ip, explicit_port or default_port, chosen.mac, chosen.uuid)
+            alt = Peer(proto, chosen.key, chosen.name, chosen.host, chosen.platform,
+                       chosen.ip, explicit_port or default_port, chosen.mac, chosen.uuid)
+            alt.ips = dict(chosen.ips) if isinstance(chosen.ips, dict) else {}
+            alt.group = chosen.group
+            chosen = alt
         return chosen
 
     # ---------------- 连接与会话 ----------------
@@ -2689,14 +2908,35 @@ class Node(object):
         raise last_err or ProtErr("无法连接 %s" % peer.label())
 
     def _candidates(self, peer) -> list:
-        """优先高协议；高协议连不上时退回到同一好友的另一代协议条目。"""
-        out = [peer]
+        """按「高协议 → 同协议的其他网卡地址 → 另一代协议」的顺序列候选。
+
+        同一台机器常有多块网卡，我们只能从其中一个地址连上；广播里报的
+        主地址不一定通，所以这里把同一会话出现过的其他地址也排进候选，
+        连不上就换下一个，用户无感知。
+        """
+        out = []
+        base = [peer]
         for m in self.group_members(peer):
             if (m.proto, m.key) == (peer.proto, peer.key):
                 continue
             if not m.online:
                 continue
-            out.append(m)
+            base.append(m)
+        base.sort(key=lambda p: (not p.online, -proto_rank(p.proto), -p.last_seen))
+        for p in base:
+            ips = p.ip_list() or [p.ip]
+            for ip in ips:
+                if not ip:
+                    continue
+                cand = p
+                if ip != p.ip:
+                    cand = Peer(p.proto, p.key, p.name, p.host, p.platform, ip, p.port,
+                                p.mac, p.uuid)
+                    cand.ips = dict(p.ips) if isinstance(p.ips, dict) else {}
+                    cand.group = p.group
+                if not any((c.proto, c.key, c.ip) == (cand.proto, cand.key, cand.ip)
+                           for c in out):
+                    out.append(cand)
         return out
 
     async def _open_session(self, peer: Peer):
@@ -2925,7 +3165,12 @@ def wrap_display(text: str, width: int) -> list:
 
 
 def ensure_vt_windows() -> bool:
-    """Windows 控制台开启 VT 转义序列。"""
+    """Windows 控制台开启 VT 转义序列，并关掉「写到行尾自动换行」。
+
+    自动换行是 cmd 窗口里界面错乱的另一个来源：某一行写满整宽后，
+    控制台会在行尾自动折到下一行，整个画面于是整体下移、顶部被推出
+    可视区。TUI 每行都自己截断到窗口宽度，不需要控制台再帮忙换行。
+    """
     if not IS_WINDOWS:
         return True
     try:
@@ -2934,10 +3179,123 @@ def ensure_vt_windows() -> bool:
         handle = kernel32.GetStdHandle(-11)
         mode = ctypes.c_uint32()
         if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
-            kernel32.SetConsoleMode(handle, mode.value | 0x0004)
+            kernel32.SetConsoleMode(handle, (mode.value | 0x0004) & ~0x0002)
         return True
     except Exception:
         return False
+
+
+def _windows_window_size():
+    """Windows 控制台「可见窗口」的列数/行数。
+
+    `shutil.get_terminal_size()` 在 Windows 上返回的是**缓冲区**大小，
+    cmd.exe 默认缓冲区高 9001 行，于是按它铺满整屏会超出可见窗口：
+    conhost 一滚动，最上面的标题栏和好友列表就被顶掉了 —— 这正是
+    「在 cmd 里界面显示不全（上部分没有显示）」的原因。
+    这里直接读窗口矩形（srWindow），拿真正看得见的那几行几列。
+    """
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class COORD(ctypes.Structure):
+            _fields_ = [("X", ctypes.c_short), ("Y", ctypes.c_short)]
+
+        class SMALL_RECT(ctypes.Structure):
+            _fields_ = [("Left", ctypes.c_short), ("Top", ctypes.c_short),
+                        ("Right", ctypes.c_short), ("Bottom", ctypes.c_short)]
+
+        class CONSOLE_SCREEN_BUFFER_INFO(ctypes.Structure):
+            _fields_ = [("dwSize", COORD), ("dwCursorPosition", COORD),
+                        ("wAttributes", wintypes.WORD), ("srWindow", SMALL_RECT),
+                        ("dwMaximumWindowSize", COORD)]
+
+        k32 = ctypes.windll.kernel32
+        handle = k32.GetStdHandle(-11)
+        info = CONSOLE_SCREEN_BUFFER_INFO()
+        if not k32.GetConsoleScreenBufferInfo(handle, ctypes.byref(info)):
+            return None
+        cols = info.srWindow.Right - info.srWindow.Left + 1
+        rows = info.srWindow.Bottom - info.srWindow.Top + 1
+        if cols <= 0 or rows <= 0:
+            return None
+        return int(cols), int(rows)
+    except Exception:
+        return None
+
+
+def _reset_console_viewport():
+    """把 Windows 控制台的光标和视窗拉回缓冲区左上角。
+
+    cmd.exe 的默认缓冲区高 9001 行，跑过命令之后光标往往停在底部；
+    此时如果直接清屏写界面，视窗还停在缓冲区靠下的位置，最上面几行
+    就落在可见窗口之外 —— 用户看到的就是「界面显示不全、上部分没有」。
+    先 SetConsoleCursorPosition 到 (0,0) 再 SetConsoleWindowInfo 对齐，
+    保证界面从可见区的第一行开始画。
+    """
+    if not IS_WINDOWS:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class COORD(ctypes.Structure):
+            _fields_ = [("X", ctypes.c_short), ("Y", ctypes.c_short)]
+
+        class SMALL_RECT(ctypes.Structure):
+            _fields_ = [("Left", ctypes.c_short), ("Top", ctypes.c_short),
+                        ("Right", ctypes.c_short), ("Bottom", ctypes.c_short)]
+
+        class CONSOLE_SCREEN_BUFFER_INFO(ctypes.Structure):
+            _fields_ = [("dwSize", COORD), ("dwCursorPosition", COORD),
+                        ("wAttributes", wintypes.WORD), ("srWindow", SMALL_RECT),
+                        ("dwMaximumWindowSize", COORD)]
+
+        k32 = ctypes.windll.kernel32
+        k32.SetConsoleCursorPosition.argtypes = [wintypes.HANDLE, COORD]
+        k32.SetConsoleCursorPosition.restype = wintypes.BOOL
+        k32.SetConsoleWindowInfo.argtypes = [wintypes.HANDLE, wintypes.BOOL,
+                                             ctypes.POINTER(SMALL_RECT)]
+        k32.SetConsoleWindowInfo.restype = wintypes.BOOL
+        handle = k32.GetStdHandle(-11)
+        info = CONSOLE_SCREEN_BUFFER_INFO()
+        if not k32.GetConsoleScreenBufferInfo(handle, ctypes.byref(info)):
+            return False
+        if info.dwSize.Y <= 0:
+            return False
+        # 1) 光标归位（顺便把视窗滚回顶部）
+        k32.SetConsoleCursorPosition(handle, COORD(0, 0))
+        # 2) 显式把可见窗口对齐到缓冲区顶部
+        rect = SMALL_RECT(0, 0, max(0, info.srWindow.Right),
+                           max(0, info.srWindow.Bottom - info.srWindow.Top))
+        k32.SetConsoleWindowInfo(handle, True, ctypes.byref(rect))
+        return True
+    except Exception:
+        return False
+
+
+def console_size(default=(80, 24)):
+    """终端可见区域的 (列, 行)。Windows 上取窗口而不是缓冲区。"""
+    if IS_WINDOWS:
+        got = _windows_window_size()
+        if got:
+            return got
+    try:
+        size = shutil.get_terminal_size(default)
+        return int(size.columns), int(size.lines)
+    except Exception:
+        return default
+
+
+def tui_geometry(default=(80, 24)):
+    """TUI 的布局尺寸：宽、高都夹在合理范围内。
+
+    `shutil.get_terminal_size()` 在 Windows 上返回的是控制台**缓冲区**
+    （cmd.exe 默认 9001 行）。按缓冲区铺满整屏会让内容滚出可见窗口，
+    标题栏和好友列表就被顶掉、看不见了；这里改用窗口尺寸并做上下限保护。
+    """
+    cols, rows = console_size(default)
+    return max(40, min(int(cols), 400)), max(12, min(int(rows), 200))
 
 
 def print_peer_table(console, peers, node=None):
@@ -3262,6 +3620,7 @@ class _WinConsoleInput(object):
 
     LEFT_CTRL_PRESSED = 0x0008
     RIGHT_CTRL_PRESSED = 0x0004
+    SHIFT_PRESSED = 0x0010
 
     VK_NAMES = {
         0x26: "UP", 0x28: "DOWN", 0x25: "LEFT", 0x27: "RIGHT",
@@ -3433,7 +3792,10 @@ class _WinConsoleInput(object):
             ch = ""          # 功能键/方向键的 uChar 是 NUL，要靠虚拟键码识别
         ctrl = bool(ev.dwControlKeyState &
                     (self.LEFT_CTRL_PRESSED | self.RIGHT_CTRL_PRESSED))
+        shift = bool(ev.dwControlKeyState & self.SHIFT_PRESSED)
         vk = ev.wVirtualKeyCode
+        if vk == 0x09:                       # VK_TAB：Tab / Shift+Tab
+            return ["BTAB" if shift else "TAB"]
         if ch:
             code = ord(ch)
             if ch in ("\r", "\n"):
@@ -3441,7 +3803,7 @@ class _WinConsoleInput(object):
             if ch == "\x08":
                 return ["BACKSPACE"]
             if ch == "\t":
-                return ["TAB"]
+                return ["BTAB" if shift else "TAB"]
             if ch == "\x1b":
                 return ["ESC"]
             if 0x01 <= code <= 0x1A:
@@ -3547,6 +3909,9 @@ class KeyReader(object):
                     name = self._WIN_SPECIAL.get(code, "")
                     if name:
                         keys.append(name)
+                    elif code == "\x0f":
+                        # msvcrt 下 Shift+Tab 是 "\x00" + "\x0f"
+                        keys.append("BTAB")
                     continue
                 keys.extend(self._map_char(ch))
             if got:
@@ -3557,12 +3922,18 @@ class KeyReader(object):
         return keys
 
     # ---- POSIX ----
+    # 单独按 Esc 时终端只发一个 0x1B，它和方向键等转义序列的前缀完全一样。
+    # 不能一直等后续字节（那样 Esc 永远出不来，按下去毫无反应），
+    # 也不能立刻当成 Esc（快速按方向键会把 ESC 先吃掉）。
+    # 折中：先等一小会儿，没凑齐就按 Esc 处理。
+    ESC_WAIT = 0.04
+
     def _read_posix(self, timeout):
         import select
         keys = []
         r, _, _ = select.select([self.fd], [], [], timeout)
         if not r:
-            return keys
+            return self._finish_lone_esc(keys)
         try:
             data = os.read(self.fd, 4096)
         except OSError:
@@ -3571,6 +3942,24 @@ class KeyReader(object):
             return ["EOF"]
         self.buf += data
         keys.extend(self._parse_posix())
+        if self.buf == b"\x1b":
+            # 只收到一个 ESC 前缀：短等一次凑齐序列，否则当成 Esc
+            r2, _, _ = select.select([self.fd], [], [], self.ESC_WAIT)
+            if r2:
+                try:
+                    more = os.read(self.fd, 64)
+                except OSError:
+                    more = b""
+                if more:
+                    self.buf += more
+                    keys.extend(self._parse_posix())
+        return self._finish_lone_esc(keys)
+
+    def _finish_lone_esc(self, keys):
+        """缓冲区里只剩一个 0x1B：说明是单独按的 Esc，不是序列前缀。"""
+        if self.buf == b"\x1b":
+            self.buf = b""
+            keys.append("ESC")
         return keys
 
     _SEQ = [
@@ -3883,7 +4272,8 @@ class Tui(object):
     def load_history_peers(self):
         """把数据库里出现过的联系人补进列表（离线也能翻记录）。
 
-        同一个人可能先走 v1、后来走 v2，数据库里是两行；这里合成一条。
+        同一个人可能先走 v1、后来走 v2，也可能换过网卡；数据库里是几行，
+        这里交给 Node 的归并逻辑合成一条。
         """
         if not self.history:
             return
@@ -3892,7 +4282,7 @@ class Tui(object):
         except Exception as e:
             LOG.debug("读取历史联系人失败: %s", e)
             return
-        groups = {}
+        allp = []
         for row in rows:
             p = Peer(row["proto"], row["peer_key"],
                      row["name"] or "",
@@ -3900,6 +4290,16 @@ class Tui(object):
                      row["ip"] or "", int(row["port"] or 0))
             p.last_seen = 0.0     # 历史联系人按离线处理
             p.timeout = 60
+            if row["ip"]:
+                p.ips = {row["ip"]: 0.0}
+            allp.append(p)
+        try:
+            # 历史好友也参与归并，才能和在线时是同一条会话
+            self.node.register_known_peers(allp)
+        except Exception as e:
+            LOG.debug("登记历史好友失败: %s", e)
+        groups = {}
+        for p in allp:
             groups.setdefault(peer_identity(p), []).append(p)
         peers = []
         keys = {}
@@ -3948,19 +4348,26 @@ class Tui(object):
             return
         items = []
         for r in rows:
-            ts = time.strftime("%H:%M:%S", time.localtime(r.get("ts") or 0))
+            ts = float(r.get("ts") or 0)
+            lt = time.localtime(ts)
             if r["kind"] == "text":
                 who = "我" if r["direction"] == "out" else (r["peer_name"] or peer.label())
-                items.append({"t": ts, "who": who, "text": r["content"] or "", "kind": "msg"})
+                info = {"who": who, "text": r["content"] or "", "kind": "msg"}
             elif r["kind"] == "file":
                 if r["direction"] == "out":
                     text = "已发送 %s" % (r["file_name"] or "")
                 else:
                     text = "已接收 %s → %s" % (r["file_name"] or "", r["file_path"] or "")
-                items.append({"t": ts, "who": "", "text": text, "kind": "sys"})
+                info = {"who": "", "text": text, "kind": "sys"}
             else:
-                items.append({"t": ts, "who": "", "text": r["content"] or "", "kind": "err"})
+                info = {"who": "", "text": r["content"] or "", "kind": "err"}
+            item = {"t": time.strftime(self.console.time_format, lt),
+                    "date": time.strftime("%Y-%m-%d", lt), "ts": ts}
+            item.update(info)
+            items.append(item)
         self.msgs[key] = items + self.msgs.get(key, [])
+        # 刚切换到这个会话时消息是后补的：必须重画，否则会先看到「还没有聊天记录」
+        self.dirty = True
 
     def refresh_peers(self):
         old = [self.key_of(p) for p in self.peers]
@@ -3992,7 +4399,11 @@ class Tui(object):
         return peer_identity(peer)
 
     def append(self, key, who, text, kind="msg"):
-        item = {"t": now_str(self.console.time_format), "who": who, "text": text, "kind": kind}
+        ts = time.time()
+        lt = time.localtime(ts)
+        item = {"t": time.strftime(self.console.time_format, lt),
+                "date": time.strftime("%Y-%m-%d", lt),
+                "ts": ts, "who": who, "text": text, "kind": kind}
         self.msgs.setdefault(key, []).append(item)
         if len(self.msgs[key]) > 2000:
             del self.msgs[key][:1000]
@@ -4060,13 +4471,75 @@ class Tui(object):
 
     # ---------------- 绘制 ----------------
 
+    @staticmethod
+    def _day_label(date_str: str) -> str:
+        """日期分割线的文案：今天 / 昨天 / 2026年11月4日 星期三。"""
+        try:
+            d = time.strptime(date_str, "%Y-%m-%d")
+        except (ValueError, TypeError):
+            return date_str
+        today = time.localtime()
+        week = "一二三四五六日"[d.tm_wday]
+        head = "%d年%02d月%02d日 星期%s" % (d.tm_year, d.tm_mon, d.tm_mday, week)
+        if (d.tm_year, d.tm_yday) == (today.tm_year, today.tm_yday):
+            return "今天  " + head
+        yday = time.localtime(time.time() - 86400)
+        if (d.tm_year, d.tm_yday) == (yday.tm_year, yday.tm_yday):
+            return "昨天  " + head
+        return head
+
+    def _chat_lines(self, cur, width):
+        """聊天区内容：按「日期」分组，跨天时插一条带日期的分割线。"""
+        lines = []
+        if not cur:
+            lines.append((" 还没有选择好友。按 ↑↓ / Tab 选择，或等待对方上线。", "grey"))
+            lines.append(("", ""))
+            return lines
+        head = " 与 %s (%s)  %s/%s" % (cur.label(), cur.ip,
+                                      proto_label(self.node, cur),
+                                      cur.platform or "?")
+        lines.append((truncate_display(head, width), "bold"))
+        last_date = None
+        for m in self.msgs.get(self.key_of(cur), []):
+            date = m.get("date") or ""
+            if date and date != last_date:
+                # 跨天了（或者是第一次显示）：加一条分割线写明是哪一天，
+                # 否则只有时分秒，跨天会话会把不同天混在一起。
+                text = " %s " % self._day_label(date)
+                if disp_width(text) + 4 > width:
+                    # 窗口太窄：退成 11-04 这样的短日期
+                    try:
+                        text = " %s " % time.strftime("%m-%d", time.strptime(date, "%Y-%m-%d"))
+                    except (ValueError, TypeError):
+                        text = " %s " % date
+                if disp_width(text) + 2 > width:
+                    text = ""
+                side = max(0, (width - disp_width(text)) // 2)
+                left_rule = "─" * side
+                right_rule = "─" * max(0, width - side - disp_width(text))
+                lines.append((truncate_display(left_rule + text + right_rule, width),
+                              "grey"))
+                last_date = date
+            if m["kind"] == "msg":
+                prefix = "[%s] %s: " % (m["t"], m["who"])
+            else:
+                prefix = "[%s] * " % m["t"]
+            color = "grey" if m["kind"] == "sys" else ("red" if m["kind"] == "err" else "")
+            # 行首补一个空格，所以正文按 width-1 折行，保证整行不超宽
+            for ln in wrap_display(prefix + m["text"], max(4, width - 1)):
+                lines.append((" " + ln, color))
+        if len(lines) == 1:
+            lines.append((" 还没有聊天记录。", "grey"))
+        return lines
+
     def draw(self):
-        cols, rows = shutil.get_terminal_size((80, 24))
-        cols = max(60, cols)
-        rows = max(16, rows)
-        left_w = max(24, min(34, cols // 3 + 8))
-        right_w = cols - left_w - 1
-        body_h = rows - 3
+        cols, rows = tui_geometry((80, 24))
+        # 每行都留出最后一格不写：终端在「写到最后一列」时进入延迟换行状态，
+        # 再输出 \x1b[K 或换行就会真的折行，整屏上滚、顶部标题被顶掉。
+        edge = max(20, cols - 1)
+        left_w = max(20, min(34, edge // 3 + 8))
+        right_w = max(20, edge - left_w - 1)
+        body_h = max(4, rows - 3)
         cur = self.current()
 
         out = []
@@ -4074,19 +4547,15 @@ class Tui(object):
         # 顶栏
         title = " 传书 chuanshu %s" % __version__
         online = sum(1 for p in self.peers if p.online)
-        right = "我: %s   在线 %d   " % (self.node.identity.name, online)
-        gap = max(1, cols - disp_width(title) - disp_width(right))
+        right = "我: %s   在线 %d " % (self.node.identity.name, online)
+        gap = max(1, edge - disp_width(title) - disp_width(right))
         out.append(self.console.c(title, "bold") + " " * gap + self.console.c(right, "grey"))
 
         # 左栏
         left = [(" 好友 (%d)" % len(self.peers), "bold")]
-        ip_w = 15
-        name_w = max(6, left_w - 3 - ip_w)
         for i, p in enumerate(self.peers):
             mark = ">" if i == self.sel else " "
-            name = pad_display(p.label(), name_w)
-            ip = pad_display(p.ip, ip_w)
-            line = " %s %s %s" % (mark, name, ip)
+            line = " %s %s  %s" % (mark, p.label(), p.ip)
             if self.unread.get(self.key_of(p)):
                 line = truncate_display(line, left_w - 2) + " *"
             color = "cyan" if i == self.sel else ("grey" if not p.online else "")
@@ -4096,22 +4565,7 @@ class Tui(object):
         if self.picker is not None:
             chat = self._picker_lines(right_w - 2, body_h)
         else:
-            chat = []
-            if cur:
-                chat.append((" 与 %s (%s)  %s/%s" % (cur.label(), cur.ip,
-                                                     proto_label(self.node, cur),
-                                                     cur.platform or "?"), "bold"))
-                for m in self.msgs.get(self.key_of(cur), []):
-                    if m["kind"] == "msg":
-                        prefix = "[%s] %s: " % (m["t"], m["who"])
-                    else:
-                        prefix = "[%s] * " % m["t"]
-                    color = "grey" if m["kind"] == "sys" else ("red" if m["kind"] == "err" else "")
-                    for i, ln in enumerate(wrap_display(prefix + m["text"], right_w - 2)):
-                        chat.append((" " + ln, color))
-            else:
-                chat.append((" 还没有选择好友。按 ↑↓ 选择，或等待对方上线。", "grey"))
-                chat.append(("", ""))
+            chat = self._chat_lines(cur, right_w - 2)
 
             visible = body_h
             total = len(chat)
@@ -4143,24 +4597,37 @@ class Tui(object):
         line_text = "".join(self.input)
         fs_mode = line_text.lstrip().startswith("@") or " @" in line_text
         prompt = " 发送文件: " if fs_mode else " 输入: "
-        avail = max(10, cols - disp_width(prompt) - 1)
+        avail = max(10, edge - disp_width(prompt) - 1)
         start = 0
         while start < self.cursor and disp_width("".join(self.input[start:self.cursor])) > avail - 1:
             start += 1
         shown = truncate_display("".join(self.input[start:]), avail)
         out.append(self.console.c(prompt, "yellow") + shown)
-        cursor_col = 1 + disp_width(prompt) + disp_width("".join(self.input[start:self.cursor])) + 1
+        cursor_col = 1 + disp_width(prompt) + disp_width("".join(self.input[start:self.cursor]))
+        cursor_col = max(1, min(cols, cursor_col))
 
         # 底栏
         if self.picker is not None:
-            hint = " ↑↓选择  Enter进入/发送  Space标记  F9发送标记  Backspace上级(盘符根→此电脑)  Esc取消 "
+            hints = [" ↑↓选择 Enter进入/发送 Space标记 F9发送标记 Esc取消 ",
+                     " ↑↓ Enter Space F9 Esc取消 ",
+                     " ↑↓ Enter Space Esc "]
         else:
-            hint = " ↑↓选人  Tab切换  Enter发送  @路径/拖入文件自动@  F2选择文件  F5刷新  Ctrl+X退出 "
+            hints = [" ↑↓选人  Tab/Shift+Tab切换  Enter发送  @路径/拖入文件  F2选文件  F5刷新  Ctrl+X退出 ",
+                     " ↑↓选人 Tab切换 Enter发送 @路径 F2选文件 Ctrl+X退出 ",
+                     " ↑↓ Tab Enter @路径 Ctrl+X "]
+        hint = hints[0]
         if self.busy:
             hint = " %s " % self.busy
         elif self.status:
             hint = " %s " % self.status
-        out.append(self.console.c(truncate_display(hint, cols), "grey"))
+        else:
+            for cand in hints:
+                hint = cand
+                if disp_width(cand) <= cols - 1:
+                    break
+        # 最后一行不要写满整宽：写满最后一格可能触发终端自动换行，
+        # 整屏再往下滚一行，顶部标题就看不见了。
+        out.append(self.console.c(truncate_display(hint, max(1, cols - 1)), "grey"))
 
         buf = "\x1b[?25l\x1b[H"
         for i, line in enumerate(out):
@@ -4318,12 +4785,22 @@ class Tui(object):
         终端里把文件拖进来，其实就是往里“粘贴”了一段路径文本
         （含空格时通常带引号）。这里先攒一小会儿，确认整段确实是磁盘上
         存在的路径，就自动在前面补上 @，多个文件自动变成多路径。
+
+        注意：只有「可打印字符」才会被攒起来。Esc / 回车之类的控制键
+        必须立刻生效，否则用户按 Esc 会感觉「没反应」。
         """
         if self.quit or not keys:
             return
+        # 先处理非打印键（含 Esc），再处理字符攒批，避免控制键被延迟
         printable = all(len(k) == 1 and k.isprintable() for k in keys)
-        if (self.picker is None and printable
-                and (self._drop_chars or len(keys) >= self._DROP_MIN_CHARS)):
+        if not printable and self._drop_chars:
+            self._flush_drop()
+        if not printable:
+            for k in keys:
+                self.handle_key(k)
+            return
+        if self.picker is None and (self._drop_chars
+                                    or len(keys) >= self._DROP_MIN_CHARS):
             # 长路径可能被拆成几批，先攒着，等这一阵字符停下来再判断
             self._drop_chars.extend(keys)
             self._drop_deadline = time.time() + 0.3
@@ -4427,6 +4904,10 @@ class Tui(object):
         if key == "ESC":
             self.input = []
             self.cursor = 0
+            self._drop_chars = []
+            self._drop_deadline = 0.0
+            self.scroll = 0
+            self.status = ""
             self.dirty = True
             return
         if key in ("UP", "DOWN"):
@@ -4435,14 +4916,15 @@ class Tui(object):
                 self.scroll = 0
                 self.dirty = True
             return
-        if key == "TAB":
+        if key in ("TAB", "BTAB"):
             if self.peers:
-                self.sel = (self.sel + 1) % len(self.peers)
+                step = -1 if key == "BTAB" else 1
+                self.sel = (self.sel + step) % len(self.peers)
                 self.scroll = 0
                 self.dirty = True
             return
         if key in ("PGUP", "PGDN", "WHEEL_UP", "WHEEL_DOWN"):
-            cols, rows = shutil.get_terminal_size((80, 24))
+            cols, rows = tui_geometry((80, 24))
             if key in ("PGUP", "PGDN"):
                 step = max(3, rows - 6)          # 整页
             else:
@@ -4515,6 +4997,9 @@ class Tui(object):
             self.status = "端口被占用：%s（本机传书在运行？）" % "、".join(self.node.unavailable)
         self.node.send_hello()
         self.keys.enable(mouse=self.mouse)
+        # 先把视窗和光标拉回左上角，再进备用缓冲区并清屏：
+        # 否则 cmd 里光标停在缓冲区底部，第一屏会从底部开始画，顶部被顶掉。
+        _reset_console_viewport()
         sys.stdout.write("\x1b[?1049h\x1b[2J")
         try:
             while not self.quit:
@@ -4524,8 +5009,11 @@ class Tui(object):
                 self.ensure_loaded(self.current())
                 self.feed_keys(self.keys.read(0.05))
                 self.tick_drop()
-                size = shutil.get_terminal_size((80, 24))
-                if (size.columns, size.lines) != self._last_size:
+                # 按键里可能刚切换了会话：先把新会话的聊天记录补上再画，
+                # 否则会闪一帧「还没有聊天记录」。
+                self.ensure_loaded(self.current())
+                size = tui_geometry((80, 24))
+                if size != self._last_size:
                     sys.stdout.write("\x1b[2J")
                     self.dirty = True
                 if self.dirty or (time.time() - self._last_draw) > 1.0:
@@ -4707,6 +5195,180 @@ def cmd_selftest(cfg, args):
         finally:
             node.stop()
 
+    def t_multi_ip():
+        """一个人多块网卡：只留一个会话、只显示一个 IP，别的地址当备用。"""
+        node = Node(deep_merge(DEFAULT_CONFIG, {"history": {"enabled": False}}), silent)
+        try:
+            v1 = node._register_v1_peer("多网卡", "h1", "02:00:00:00:00:ab",
+                                        "Linux", "10.0.0.7")
+            v2 = node._register_v2_peer("uuid-multi", "192.168.1.9", name="多网卡",
+                                         platform="Linux", port=39901)
+            # 同一个 v1 又换了一块网卡广播：不能多出记录，也不能多出会话
+            again = node._register_v1_peer("多网卡", "h1", "02:00:00:00:00:ab",
+                                           "Linux", "172.16.0.4")
+            assert again is v1
+            view = node.peers()
+            assert len(view) == 1, [str(p) for p in view]
+            assert len(node.all_peers()) == 2, [str(p) for p in node.all_peers()]
+            assert sorted(again.ip_list()) == ["10.0.0.7", "172.16.0.4"], again.ip_list()
+            # 主地址只有一个，而且一定是它报过的地址之一
+            assert view[0].ip in view[0].ip_list(), (view[0].ip, view[0].ip_list())
+            # 连接候选覆盖所有网卡地址：主地址不通时自动换另一个
+            cands = [(c.proto, c.ip) for c in node._candidates(v2)]
+            assert ("v2", "192.168.1.9") in cands, cands
+            assert ("v1", "10.0.0.7") in cands and ("v1", "172.16.0.4") in cands, cands
+            # 用备用地址找人也落回同一个会话
+            assert node.resolve("172.16.0.4").group == node.resolve("多网卡").group
+            # 同协议两台机器：不合并
+            node._register_v1_peer("多网卡", "h2", "02:00:00:00:00:ac", "Linux", "10.0.0.8")
+            assert len(node.peers()) == 2, [str(p) for p in node.peers()]
+        finally:
+            node.stop()
+
+    def t_day_divider():
+        """跨天会话要加日期分割线；同一天只加一条。"""
+        ui = object.__new__(Tui)
+        ui.msgs = {}
+        peer = Peer("v1", "02:00:00:00:00:0b", "日期测试", "", "Linux", "10.0.0.9")
+        node = Node(deep_merge(DEFAULT_CONFIG, {"history": {"enabled": False}}), silent)
+        try:
+            ui.node = node
+            ui.console = silent
+            key = Tui.key_of(peer)
+            ui.msgs[key] = [
+                {"t": "23:59:59", "date": "2026-11-03", "who": "我", "text": "a", "kind": "msg"},
+                {"t": "00:00:05", "date": "2026-11-04", "who": "对方", "text": "b", "kind": "msg"},
+                {"t": "00:01:00", "date": "2026-11-04", "who": "我", "text": "c", "kind": "msg"},
+            ]
+            lines = ui._chat_lines(peer, 60)
+            rules = [ln for ln, _ in lines if "──" in ln]
+            assert len(rules) == 2, rules
+            assert "2026年11月03日" in rules[0], rules[0]
+            assert "2026年11月04日" in rules[1], rules[1]
+            assert "星期" in rules[1], rules[1]
+            # 文案：今天/昨天
+            today = time.strftime("%Y-%m-%d")
+            assert ui._day_label(today).startswith("今天"), ui._day_label(today)
+            yday = time.strftime("%Y-%m-%d", time.localtime(time.time() - 86400))
+            assert ui._day_label(yday).startswith("昨天"), ui._day_label(yday)
+        finally:
+            node.stop()
+
+    def t_keys():
+        """Esc 回到主菜单（清空输入和临时状态）；Shift+Tab 反向切会话。"""
+        ui = object.__new__(Tui)
+        ui.node = Node(deep_merge(DEFAULT_CONFIG, {"history": {"enabled": False}}), silent)
+        try:
+            ui.console = silent
+            ui.peers = [Peer("v1", "a", "A"), Peer("v1", "b", "B"), Peer("v1", "c", "C")]
+            ui.sel, ui.msgs, ui.unread = 0, {}, {}
+            ui.input, ui.cursor = list("@D:\\临时\\某个文件.txt"), 3
+            ui.picker, ui.scroll, ui.status, ui.busy = None, 5, "正在做什么", ""
+            ui.dirty, ui.quit = False, False
+            ui._drop_chars, ui._drop_deadline = list("abc"), 1.0
+            ui.handle_key("ESC")
+            assert ui.input == [] and ui.cursor == 0
+            assert ui._drop_chars == [] and ui.status == "" and ui.scroll == 0
+            # 攒着路径时按 Esc：也要立刻生效，不能被拖拽缓冲延迟
+            ui._drop_chars, ui._drop_deadline = list("C:\\a.txt"), 1e18
+            ui.input, ui.cursor = [], 0
+            ui.feed_keys(["ESC"])
+            assert ui._drop_chars == [] and ui.input == [], ui._drop_chars
+            ui.handle_key("TAB")
+            assert ui.sel == 1, ui.sel
+            ui.handle_key("BTAB")
+            assert ui.sel == 0, ui.sel
+            ui.handle_key("BTAB")
+            assert ui.sel == 2, "Shift+Tab 要能反向绕回去"
+            ui.input, ui.cursor = list("hello"), 5
+            ui.handle_key("ESC")
+            assert ui.input == [] and ui.dirty
+        finally:
+            ui.node.stop()
+
+    def t_layout():
+        """小窗口下也不能顶掉第一行：每一屏的行数、行宽都要卡在窗口内。"""
+
+        class _Out(object):
+            def __init__(self):
+                self.text = ""
+
+            def write(self, t):
+                self.text += t
+
+            def flush(self):
+                pass
+
+        ui = object.__new__(Tui)
+        ui.console = silent
+        ui.node = Node(deep_merge(DEFAULT_CONFIG, {"history": {"enabled": False}}), silent)
+        try:
+            peer = Peer("v2", "uuid-layout", "布局测试", "", "Linux/UOS", "10.0.0.9", 39901)
+            ui.peers = [peer]
+            ui.sel, ui.unread, ui.picker = 0, {}, None
+            ui.input, ui.cursor = [], 0
+            ui.busy, ui.status, ui.scroll = "", "", 0
+            ui._max_scroll = 0
+            ui.msgs = {Tui.key_of(peer): [
+                {"t": "23:59:59", "date": "2026-11-03", "who": "我",
+                 "text": "跨天前的最后一句", "kind": "msg"},
+                {"t": "00:00:05", "date": "2026-11-04", "who": "布局测试",
+                 "text": "新的一天" * 20, "kind": "msg"},
+            ]}
+            old_geo, old_out = globals()["tui_geometry"], sys.stdout
+            try:
+                for cols, rows in ((80, 24), (100, 12), (46, 12), (200, 60)):
+                    globals()["tui_geometry"] = (
+                        lambda d=(80, 24), c=cols, r=rows: (c, r))
+                    out = _Out()
+                    sys.stdout = out
+                    try:
+                        ui.draw()
+                    finally:
+                        sys.stdout = old_out
+                    plain = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]",
+                                   "", out.text.replace("\x1b[H", ""))
+                    lines = plain.split("\r\n")
+                    assert len(lines) == rows, (cols, rows, len(lines))
+                    assert lines[0].startswith(" 传书 chuanshu"), lines[0]
+                    assert max(disp_width(x) for x in lines) <= cols, (cols, rows)
+                    # 最后一行必须是底栏提示，输入行在它上面
+                    assert "Ctrl+X" in lines[-1], lines[-1]
+                # 内容很长时会被滚动切成尾部，所以日期分割线单独看完整内容
+                for w in (20, 26, 63, 160):
+                    chat = ui._chat_lines(peer, w)
+                    assert any("──" in ln for ln, _ in chat), (w, chat)
+                    assert max(disp_width(ln) for ln, _ in chat) <= w, w
+            finally:
+                globals()["tui_geometry"] = old_geo
+                sys.stdout = old_out
+        finally:
+            ui.node.stop()
+
+    def t_escape_parse():
+        """单独按 Esc 必须真的变成 ESC，不能卡在「等转义序列后续字节」上。"""
+        if IS_WINDOWS:
+            # Windows 走 ReadConsoleInputW，Esc 是独立按键事件，不涉及前缀歧义
+            return
+        r, w = os.pipe()
+        try:
+            kr = object.__new__(KeyReader)
+            kr.fd, kr.buf = r, b""
+            os.write(w, b"\x1b")
+            keys = kr._read_posix(0.2)
+            assert keys == ["ESC"], keys
+            # 方向键是完整序列：不能被误判成 Esc
+            os.write(w, b"\x1b[B")
+            keys = kr._read_posix(0.2)
+            assert keys == ["DOWN"], keys
+            # 带修饰的方向键（Shift+Tab 之外的情况）也不能漏
+            os.write(w, b"\x1b[Z")
+            keys = kr._read_posix(0.2)
+            assert keys == ["BTAB"], keys
+        finally:
+            os.close(r)
+            os.close(w)
+
     def t_input_paths():
         d = tempfile.mkdtemp(prefix="chuanshu_paths_")
         try:
@@ -4770,6 +5432,11 @@ def cmd_selftest(cfg, args):
     check("中文宽度/折行", t_display)
     check("身份签名格式", t_identity)
     check("两代协议好友合并（v2 优先）", t_merge)
+    check("多网卡多 IP 只算一个人", t_multi_ip)
+    check("跨天会话日期分割线", t_day_divider)
+    check("Esc 回菜单 / Shift+Tab 反向切换", t_keys)
+    check("小窗口布局不丢顶部", t_layout)
+    check("Esc 单独按键解析", t_escape_parse)
     check("拖入路径自动加 @（多文件）", t_input_paths)
     check("文件选择器：盘符根 → 此电脑 → 换盘", t_picker_drives)
 
@@ -4811,13 +5478,17 @@ def cmd_selftest(cfg, args):
         pb.announce("127.0.0.1", "v2", pa.v2_udp_port)
 
         def t_discover():
+            # 原始表里两代协议各有一条
             ok = _wait_until(lambda: any(p.proto == "v1" and p.ip == "127.0.0.1"
-                                         for p in pa.peers()), 5)
+                                         for p in pa.all_peers()), 5)
             assert ok, "发送端未发现 v1 好友"
-            ok = _wait_until(lambda: any(p.proto == "v2" for p in pa.peers()), 5)
+            ok = _wait_until(lambda: any(p.proto == "v2" for p in pa.all_peers()), 5)
             assert ok, "发送端未发现 v2 好友"
-            names = [p.name for p in pa.peers()]
-            assert "自检接收端" in names, names
+            # 归并后只算一个人：同一个人不因为两代协议 / 多网卡变成两个会话
+            view = pa.peers()
+            assert len(view) == 1, [str(p) for p in view]
+            assert view[0].name == "自检接收端", view[0].name
+            assert len(pa.group_members(view[0])) == 2
 
         check("UDP 好友发现（v1/v2）", t_discover)
 
@@ -4886,6 +5557,24 @@ def cmd_selftest(cfg, args):
         check("v2 文本收发", t_v2_text)
         check("v2 文件收发", t_v2_file)
         check("v2 目录收发", t_v2_dir)
+
+        def t_ip_fallback():
+            """主地址连不通时自动换同一台机器的另一个网卡地址。"""
+            # 对方报过两个地址：第一个不可达，第二个是回环（真实可达）
+            peer = pa._register_v1_peer("自检接收端", "selftest-b",
+                                        "02:00:00:00:00:0b", "Linux", "192.0.2.99")
+            peer.port = pb.v1_tcp_port
+            pa._remember_ip_locked(peer, "127.0.0.1")
+            peer.ip = "192.0.2.99"      # 故意让主地址连不通
+            cands = [(c.proto, c.ip) for c in pa._candidates(peer)]
+            assert ("v1", "192.0.2.99") in cands, cands
+            assert ("v1", "127.0.0.1") in cands, "备用地址没进候选"
+            text = "备用地址回退测试"
+            pa.send_text("192.0.2.99:%d" % pb.v1_tcp_port, text, proto="v1", timeout=40)
+            assert _wait_until(lambda: any(m.get("text") == text for m in got_msgs), 6), \
+                "主地址不通时没有回退到备用地址"
+
+        check("多网卡地址自动回退", t_ip_fallback)
     finally:
         try:
             pa.stop()
