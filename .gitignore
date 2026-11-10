@@ -1,0 +1,13 @@
+# Python 缓存
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# 本地临时文件 / 测试产物
+.tmp/
+*.log
+
+# 编辑器
+.vscode/
+.idea/
+*.swp
