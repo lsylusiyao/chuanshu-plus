@@ -863,10 +863,6 @@ def peer_identity(peer) -> tuple:
     return ("key", proto, key)
 
 
-def same_identity(a, b) -> bool:
-    return peer_identity(a) == peer_identity(b)
-
-
 def prefer_peer_key(peer) -> tuple:
     """好友排序偏好：在线优先、高协议优先、新看到的优先。"""
     return (not peer.online, -proto_rank(peer.proto), -peer.last_seen)
@@ -2908,22 +2904,25 @@ class Node(object):
         raise last_err or ProtErr("无法连接 %s" % peer.label())
 
     def _candidates(self, peer) -> list:
-        """按「高协议 → 同协议的其他网卡地址 → 另一代协议」的顺序列候选。
+        """按「指定条目 → 它的其它网卡地址 → 同一人的其它协议条目」列候选。
 
         同一台机器常有多块网卡，我们只能从其中一个地址连上；广播里报的
         主地址不一定通，所以这里把同一会话出现过的其他地址也排进候选，
         连不上就换下一个，用户无感知。
+
+        `peer` 本身永远排第一，这样 `--proto v1` 这类显式指定的协议
+        不会被自动优化成 v2（只有它连不上时才会去试别的）。
         """
         out = []
-        base = [peer]
+        rest = []
         for m in self.group_members(peer):
             if (m.proto, m.key) == (peer.proto, peer.key):
                 continue
             if not m.online:
                 continue
-            base.append(m)
-        base.sort(key=lambda p: (not p.online, -proto_rank(p.proto), -p.last_seen))
-        for p in base:
+            rest.append(m)
+        rest.sort(key=lambda p: (-proto_rank(p.proto), -p.last_seen))
+        for p in [peer] + rest:
             ips = p.ip_list() or [p.ip]
             for ip in ips:
                 if not ip:
@@ -5183,6 +5182,8 @@ def cmd_selftest(cfg, args):
             assert node.canonical_peer(v1) is v2
             assert len(node.group_members(v1)) == 2
             assert [m.proto for m in node._candidates(v2)] == ["v2", "v1"]
+            # 显式指定 v1 时不能被优化成 v2：v1 必须排在候选最前
+            assert node._candidates(v1)[0].proto == "v1"
             assert node.resolve("合并测试").proto == "v2"
             assert node.resolve("合并测试", "v1").proto == "v1"
             assert len(node.all_peers()) == 2, "原始表应保留两条"
