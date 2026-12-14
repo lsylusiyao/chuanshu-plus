@@ -25,29 +25,37 @@ jobs:
       - name: Run CLI selftest
         run: dotnet run --project src/Chuanshu.Cli/Chuanshu.Cli.csproj -c Release -- selftest
 
-  build-win-x64:
-    name: Build win-x64 (Native AOT)
+  build-windows:
+    name: Build ${{ matrix.rid }} (Native AOT)
     needs: test
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rid: win-x64
+            runner: windows-latest
+          - rid: win-arm64
+            runner: windows-11-arm
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
-      - name: Publish GUI (win-x64 Native AOT)
-        run: dotnet publish src/Chuanshu/Chuanshu.csproj -c Release -r win-x64 -p:PublishAot=true -o publish/win-x64
-      - name: Publish CLI (win-x64 Native AOT)
-        run: dotnet publish src/Chuanshu.Cli/Chuanshu.Cli.csproj -c Release -r win-x64 -p:PublishAot=true -o publish/win-x64
-      - name: Package chuanshu-win-x64.zip
+      - name: Publish GUI (${{ matrix.rid }} Native AOT)
+        run: dotnet publish src/Chuanshu/Chuanshu.csproj -c Release -r ${{ matrix.rid }} -p:PublishAot=true -o publish/${{ matrix.rid }}
+      - name: Publish CLI (${{ matrix.rid }} Native AOT)
+        run: dotnet publish src/Chuanshu.Cli/Chuanshu.Cli.csproj -c Release -r ${{ matrix.rid }} -p:PublishAot=true -o publish/${{ matrix.rid }}
+      - name: Package chuanshu-${{ matrix.rid }}.zip
         shell: pwsh
         run: |
-          Remove-Item -Force -ErrorAction SilentlyContinue publish/win-x64/*.pdb
+          Remove-Item -Force -ErrorAction SilentlyContinue publish/${{ matrix.rid }}/*.pdb
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Compress-Archive -Path publish/win-x64/* -DestinationPath dist/chuanshu-win-x64.zip -Force
+          Compress-Archive -Path publish/${{ matrix.rid }}/* -DestinationPath dist/chuanshu-${{ matrix.rid }}.zip -Force
       - uses: actions/upload-artifact@v4
         with:
-          name: chuanshu-win-x64
-          path: dist/chuanshu-win-x64.zip
+          name: chuanshu-${{ matrix.rid }}
+          path: dist/chuanshu-${{ matrix.rid }}.zip
 
   build-linux:
     name: Build ${{ matrix.rid }} (Native AOT)
@@ -101,7 +109,7 @@ jobs:
 
   release:
     name: Create GitHub Release
-    needs: [build-win-x64, build-linux]
+    needs: [build-windows, build-linux]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     steps:
@@ -115,5 +123,6 @@ jobs:
           generate_release_notes: true
           files: |
             dist/chuanshu-win-x64.zip
+            dist/chuanshu-win-arm64.zip
             dist/chuanshu-linux-x64.tar.gz
             dist/chuanshu-linux-arm64.tar.gz

@@ -6,7 +6,7 @@
     <AssemblyName>chuanshu.cli</AssemblyName>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
-    <PublishAot Condition="'$(RuntimeIdentifier)' == 'win-x64'">true</PublishAot>
+    <PublishAot Condition="$(RuntimeIdentifier.StartsWith('win-'))">true</PublishAot>
     <OptimizationPreference>Size</OptimizationPreference>
     <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
     <SatelliteResourceLanguages>zh-Hans</SatelliteResourceLanguages>
