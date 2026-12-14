@@ -15,3 +15,6 @@ __pycache__/
 bin/
 obj/
 artifacts/
+
+# 旧版单文件 Python 脚本
+chuanshu.py
