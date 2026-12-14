@@ -10,8 +10,8 @@
     <OptimizationPreference>Size</OptimizationPreference>
     <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
     <SatelliteResourceLanguages>zh-Hans</SatelliteResourceLanguages>
-    <PublishReadyToRun Condition="'$(RuntimeIdentifier)' == 'linux-arm64' or '$(RuntimeIdentifier)' == 'linux-x64'">true</PublishReadyToRun>
-    <PublishSingleFile Condition="'$(RuntimeIdentifier)' == 'linux-arm64' or '$(RuntimeIdentifier)' == 'linux-x64'">false</PublishSingleFile>
+    <PublishReadyToRun Condition="'$(PublishAot)' != 'true' and ('$(RuntimeIdentifier)' == 'linux-arm64' or '$(RuntimeIdentifier)' == 'linux-x64')">true</PublishReadyToRun>
+    <PublishSingleFile Condition="'$(PublishAot)' != 'true' and ('$(RuntimeIdentifier)' == 'linux-arm64' or '$(RuntimeIdentifier)' == 'linux-x64')">false</PublishSingleFile>
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="Chuanshu.Tests" />

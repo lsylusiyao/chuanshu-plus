@@ -1,0 +1,119 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Run unit tests
+        run: dotnet test tests/Chuanshu.Tests/Chuanshu.Tests.csproj -c Release
+      - name: Run CLI selftest
+        run: dotnet run --project src/Chuanshu.Cli/Chuanshu.Cli.csproj -c Release -- selftest
+
+  build-win-x64:
+    name: Build win-x64 (Native AOT)
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Publish GUI (win-x64 Native AOT)
+        run: dotnet publish src/Chuanshu/Chuanshu.csproj -c Release -r win-x64 -p:PublishAot=true -o publish/win-x64
+      - name: Publish CLI (win-x64 Native AOT)
+        run: dotnet publish src/Chuanshu.Cli/Chuanshu.Cli.csproj -c Release -r win-x64 -p:PublishAot=true -o publish/win-x64
+      - name: Package chuanshu-win-x64.zip
+        shell: pwsh
+        run: |
+          Remove-Item -Force -ErrorAction SilentlyContinue publish/win-x64/*.pdb
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Path publish/win-x64/* -DestinationPath dist/chuanshu-win-x64.zip -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chuanshu-win-x64
+          path: dist/chuanshu-win-x64.zip
+
+  build-linux:
+    name: Build ${{ matrix.rid }} (Native AOT)
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rid: linux-x64
+            runner: ubuntu-24.04
+          - rid: linux-arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    # Build inside AlmaLinux 8 (glibc 2.28 — the lowest glibc supported by .NET 10 + SQLite)
+    # so Native AOT binaries run on Kylin V10, UOS 20, Debian 10+, RHEL 8+, Ubuntu 20.04+, etc.
+    container:
+      image: almalinux:8
+    steps:
+      - name: Install Native AOT prerequisites
+        run: |
+          dnf install -y --allowerasing ca-certificates curl git clang zlib-devel libicu tar gzip binutils
+          dnf clean all
+      - uses: actions/checkout@v4
+      - name: Install .NET 10 SDK
+        run: |
+          curl -sSL https://dot.net/v1/dotnet-install.sh -o /tmp/dotnet-install.sh
+          bash /tmp/dotnet-install.sh --channel 10.0 --install-dir /usr/share/dotnet
+          echo "/usr/share/dotnet" >> $GITHUB_PATH
+      - name: Publish GUI (${{ matrix.rid }} Native AOT)
+        run: |
+          dotnet publish src/Chuanshu/Chuanshu.csproj -c Release -r ${{ matrix.rid }} \
+            -p:PublishAot=true -p:StripSymbols=true -o publish/${{ matrix.rid }}
+      - name: Publish CLI (${{ matrix.rid }} Native AOT)
+        run: |
+          dotnet publish src/Chuanshu.Cli/Chuanshu.Cli.csproj -c Release -r ${{ matrix.rid }} \
+            -p:PublishAot=true -p:StripSymbols=true -o publish/${{ matrix.rid }}
+      - name: Package chuanshu-${{ matrix.rid }}.tar.gz
+        run: |
+          rm -f publish/${{ matrix.rid }}/*.dbg publish/${{ matrix.rid }}/*.pdb
+          chmod +x publish/${{ matrix.rid }}/chuanshu publish/${{ matrix.rid }}/chuanshu.cli
+          for bin in publish/${{ matrix.rid }}/chuanshu publish/${{ matrix.rid }}/chuanshu.cli; do
+            echo "Max GLIBC in $bin: $(objdump -T "$bin" | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sort -V | tail -1)"
+          done
+          mkdir -p dist
+          tar -czf dist/chuanshu-${{ matrix.rid }}.tar.gz -C publish/${{ matrix.rid }} .
+          ls -lh dist/chuanshu-${{ matrix.rid }}.tar.gz publish/${{ matrix.rid }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chuanshu-${{ matrix.rid }}
+          path: dist/chuanshu-${{ matrix.rid }}.tar.gz
+
+  release:
+    name: Create GitHub Release
+    needs: [build-win-x64, build-linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/chuanshu-win-x64.zip
+            dist/chuanshu-linux-x64.tar.gz
+            dist/chuanshu-linux-arm64.tar.gz
