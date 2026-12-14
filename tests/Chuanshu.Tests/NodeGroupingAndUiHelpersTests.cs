@@ -1,0 +1,216 @@
+using Xunit;
+
+namespace Chuanshu.Tests;
+
+public sealed class NodeGroupingAndUiHelpersTests : IDisposable
+{
+    readonly DirectoryInfo root = Directory.CreateTempSubdirectory("cs-group-test-");
+
+    public void Dispose()
+    {
+        if (root.Exists) root.Delete(true);
+    }
+
+    [Fact]
+    public void Node_SeparatesDifferentClientsOnSameIp_AndMergesChuanshuPlusWithDefaultProtocol()
+    {
+        var cfgPath = Path.Combine(root.FullName, "group.json");
+        File.WriteAllText(cfgPath, """{"network":{"default_protocol":"feiq"}}""");
+        using var node = new Node(new Settings(cfgPath), persist: false);
+
+        // Same IP running official Chuanshu v2 + official iptux + official FeiQ -> 3 separate sessions
+        node.Remember(new("v2", "off-uuid", "张三", "10.0.0.10", 39901, "Linux", "pc1", Family: "chuanshu", AppId: "off-uuid"));
+        node.Remember(new("iptux", "iptux:10.0.0.10", "张三", "10.0.0.10", 2425, "iptux", "pc1", Family: "iptux", AppId: ""));
+        node.Remember(new("feiq", "feiq:10.0.0.10", "张三", "10.0.0.10", 2425, "FeiQ", "pc1", Family: "feiq", AppId: ""));
+
+        var separate = node.Groups().Where(g => g[0].Ip == "10.0.0.10").ToArray();
+        Assert.Equal(3, separate.Length);
+
+        // Same IP running 传书plus with all 4 protocols (matching AppId) -> 1 merged session, "全协议", default_protocol first
+        node.Remember(new("v1", "00:11:22:33:44:55", "李四", "10.0.0.20", 9696, "Linux", "pc2", Family: "chuanshu", AppId: ""));
+        node.Remember(new("v2", "plus-uuid", "李四", "10.0.0.20", 39901, "Linux", "pc2", Family: "chuanshu", AppId: "plus-uuid"));
+        node.Remember(new("iptux", "iptux:10.0.0.20", "李四", "10.0.0.20", 2425, "iptux", "pc2", Family: "iptux", AppId: "plus-uuid"));
+        node.Remember(new("feiq", "feiq:10.0.0.20", "李四", "10.0.0.20", 2425, "FeiQ", "pc2", Family: "feiq", AppId: "plus-uuid"));
+
+        var merged = node.Groups().Where(g => g[0].Ip == "10.0.0.20").ToArray();
+        Assert.Single(merged);
+        Assert.Equal("feiq", merged[0][0].Proto);
+        Assert.True(ProtocolDisplay.IsFullProtocols(merged[0], node.EnabledProtocolIds));
+        Assert.Equal("全协议", ProtocolDisplay.ShortSummary(merged[0], node.EnabledProtocolIds));
+        Assert.Equal("全协议", ProtocolDisplay.TerminalGroup(merged[0], node.EnabledProtocolIds));
+        Assert.True(ProtocolDisplay.MatchesTerminalGroup(merged[0], "全协议", node.EnabledProtocolIds));
+        Assert.False(ProtocolDisplay.MatchesTerminalGroup(merged[0], "飞秋", node.EnabledProtocolIds));
+    }
+
+    [Fact]
+    public void Node_PlaceholderIpNameDoesNotOverwriteKnownName()
+    {
+        var cfgPath = Path.Combine(root.FullName, "name.json");
+        File.WriteAllText(cfgPath, "{}");
+        using var node = new Node(new Settings(cfgPath), persist: false);
+
+        node.Remember(new("v2", "u-1", "王五", "10.0.0.30", 39901, "Linux", "pc", Family: "chuanshu"));
+        var updated = node.Remember(new("v2", "u-1", "10.0.0.30", "10.0.0.30", 39901, Family: "chuanshu"));
+        Assert.Equal("王五", updated.Name);
+    }
+
+    [Fact]
+    public void AttachmentInput_ParsesMarkedAndQuotedPathsWithSpaces()
+    {
+        var spacedFile = Path.Combine(root.FullName, "带空格 文件.txt");
+        File.WriteAllText(spacedFile, "hello");
+
+        Assert.True(AttachmentInput.TryFormat(spacedFile, out var formatted));
+        Assert.StartsWith("@\"", formatted);
+        Assert.Equal([spacedFile], AttachmentInput.Parse(formatted, marked: true));
+        Assert.Equal(3, AttachmentInput.Marker("你好 @" + spacedFile));
+    }
+
+    [Fact]
+    public void ComposerAttachments_ParsesLinuxFileUriListIncludingChineseNames()
+    {
+        var chineseFile = Path.Combine(root.FullName, "测试 报告.pdf");
+        var folder = Directory.CreateDirectory(Path.Combine(root.FullName, "项目资料")).FullName;
+        File.WriteAllText(chineseFile, "pdf");
+
+        var uriList = $"# comment line\r\n{new Uri(chineseFile).AbsoluteUri}\r\n{new Uri(folder).AbsoluteUri}\r\n";
+        var parsed = ChatWindow.ParseDroppedTextPaths(uriList);
+
+        Assert.Equal(2, parsed.Length);
+        Assert.Contains(chineseFile, parsed);
+        Assert.Contains(folder, parsed);
+
+        // x-special/gnome-copied-files format with leading "copy" line, trailing NUL, and duplicate URI
+        var gnomeCopied = $"copy\n{new Uri(chineseFile).AbsoluteUri}\n{new Uri(folder).AbsoluteUri}\n{new Uri(chineseFile).AbsoluteUri}\0";
+        var parsedGnome = ChatWindow.ParseDroppedTextPaths(gnomeCopied);
+        Assert.Equal(2, parsedGnome.Length);
+        Assert.Contains(chineseFile, parsedGnome);
+        Assert.Contains(folder, parsedGnome);
+    }
+
+    [Fact]
+    public async Task SingleInstance_BlocksDuplicateAndDeliversShowSignal()
+    {
+        var pipeName = $"chuanshu-test-{Guid.NewGuid():N}";
+        using var primary = SingleInstance.TryAcquire(pipeName);
+        Assert.NotNull(primary);
+
+        // Second acquire must fail
+        using var duplicate = SingleInstance.TryAcquire(pipeName);
+        Assert.Null(duplicate);
+
+        var activated = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        primary!.Listen(() => activated.TrySetResult(true));
+
+        Assert.True(SingleInstance.SignalExisting(pipeName, timeoutMs: 2000));
+        var completed = await Task.WhenAny(activated.Task, Task.Delay(2000));
+        Assert.Same(activated.Task, completed);
+        Assert.True(await activated.Task);
+    }
+
+    [Fact]
+    public async Task SingleInstance_RecoversAfterStaleLockAndSocketFromCrash()
+    {
+        var pipeName = $"chuanshu-crash-{Guid.NewGuid():N}";
+        if (!OperatingSystem.IsWindows())
+        {
+            // Simulate a stale lock file and stale socket inode left behind after SIGKILL
+            var lockPath = Path.Combine(Path.GetTempPath(), $"{pipeName}.lock");
+            File.WriteAllText(lockPath, "");
+            var socketPath = SingleInstance.LinuxSocketPath(pipeName);
+            File.WriteAllText(socketPath, "");
+            Assert.True(File.Exists(socketPath));
+        }
+
+        using var recovered = SingleInstance.TryAcquire(pipeName);
+        Assert.NotNull(recovered);
+
+        var activated = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        recovered!.Listen(() => activated.TrySetResult(true));
+
+        Assert.True(SingleInstance.SignalExisting(pipeName, timeoutMs: 2000));
+        var completed = await Task.WhenAny(activated.Task, Task.Delay(2000));
+        Assert.Same(activated.Task, completed);
+        Assert.True(await activated.Task);
+    }
+
+    [Fact]
+    public void Settings_Interfaces_UsesCacheUntilInvalidated()
+    {
+        Settings.InvalidateInterfaceCache();
+        var first = Settings.Interfaces();
+        var second = Settings.Interfaces();
+        Assert.Same(first, second);
+
+        Settings.InvalidateInterfaceCache();
+        var refreshed = Settings.Interfaces();
+        Assert.NotSame(first, refreshed);
+    }
+
+    [Fact]
+    public void Node_Groups_CachesAcrossHeartbeatRefreshesAndRebuildsOnRealChange()
+    {
+        var tmp = Path.Combine(Path.GetTempPath(), $"chuanshu-test-cache-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            var cfgPath = Path.Combine(tmp, "config.json");
+            File.WriteAllText(cfgPath, """{"identity":{"name":"me","uuid":"u-me"},"network":{"peer_timeout":60,"default_protocol":"v2"}}""");
+            using var node = new Node(new Settings(cfgPath), persist: false);
+
+            var peer = new Peer("v2", "u-alice", "Alice", "10.0.0.10", 39901, "Windows", "pc1", Family: "chuanshu", AppId: "u-alice");
+            node.Remember(peer);
+            var g1 = node.Groups();
+
+            // Repeated heartbeat with identical metadata must not bump Revision or rebuild groups
+            long revBefore = node.Revision;
+            node.Remember(peer);
+            Assert.Equal(revBefore, node.Revision);
+            Assert.Same(g1, node.Groups());
+
+            // Metadata change (e.g. nickname/name updated) must rebuild groups
+            node.Remember(peer with { Name = "Alice-New" });
+            Assert.True(node.Revision > revBefore);
+            var g2 = node.Groups();
+            Assert.NotSame(g1, g2);
+            Assert.Equal("Alice-New", g2[0][0].Name);
+
+            // MarkOffline must rebuild groups
+            node.MarkOffline("v2", "u-alice");
+            var g3 = node.Groups();
+            Assert.NotSame(g2, g3);
+            Assert.False(node.Online(g3[0][0]));
+        }
+        finally { Directory.Delete(tmp, true); }
+    }
+
+    [Fact]
+    public void History_Version_IncrementsOnMutations()
+    {
+        var tmp = Path.Combine(Path.GetTempPath(), $"chuanshu-test-hver-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            var cfgPath = Path.Combine(tmp, "config.json");
+            File.WriteAllText(cfgPath, """{"identity":{"name":"me","uuid":"u-me"}}""");
+            using var history = new History(new Settings(cfgPath), persist: false);
+            var peer = new Peer("v2", "u-bob", "Bob", "10.0.0.11", 39901);
+
+            long v0 = history.Version;
+            history.Add(new Entry(peer, "in", "text", "hello", "", 0, 1000));
+            long v1 = history.Version;
+            Assert.True(v1 > v0);
+
+            var rows = history.Read(10, members: [peer]);
+            Assert.Single(rows);
+            history.Delete([rows[0].Id]);
+            long v2 = history.Version;
+            Assert.True(v2 > v1);
+
+            history.Clear([peer]);
+            long v3 = history.Version;
+            Assert.True(v3 > v2);
+        }
+        finally { Directory.Delete(tmp, true); }
+    }
+}

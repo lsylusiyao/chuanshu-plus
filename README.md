@@ -1,402 +1,180 @@
-# chuanshu.py —— 麒麟传书（kylin-ipmsg）命令行客户端
+# 传书plus
 
-一个**纯 Python 标准库**实现的命令行程序，用来和麒麟系统上自带的「传书 / kylin-ipmsg」
-互相收发消息、文件、文件夹，并支持局域网内的好友自动发现。
+**传书plus** 是一款跨平台（Windows / Linux）局域网多协议即时通讯与文件/文件夹传输工具，基于 .NET 10 与 Avalonia 构建，提供图形桌面端 `chuanshu` 与终端工具 `chuanshu.cli`（含交互式 TUI 与命令行模式）。
 
-- 不需要安装任何图形界面框架（不需要 Qt / UKUI / X11），不需要 root，不需要编译。
-- 只依赖 Python 3.7+ 标准库，Windows x64/ARM64、Linux x64/ARM64（麒麟、统信、Ubuntu 等）通用。
-- 同时兼容两代传书协议，见下文「协议分析」。
+同时兼容以下局域网协议，并支持通过协议接口轻松扩展更多协议：
 
-```
-chuanshu.py          # 主程序（单文件，拷过去就能跑）
-config.json          # 配置文件（带注释）
-README.md            # 本文档
-```
-
----
-
-## 一、快速上手
-
-```bash
-# 0) 看本机身份与端口
-python3 chuanshu.py info
-
-# 1) 打开终端界面（推荐）
-python3 chuanshu.py tui
-
-# 2) 扫描局域网内在线的好友
-python3 chuanshu.py discover
-
-# 3) 发消息 / 发文件
-python3 chuanshu.py send     -t 192.168.1.20 "你好，文件收到了吗？"
-python3 chuanshu.py sendfile -t 张三 ./报告.pdf ./照片目录
-
-# 4) 常驻接收（适合做成开机自启的“收件箱”）
-python3 chuanshu.py serve -d ~/Downloads/传书
-
-# 5) 自检（不需要传书，本机即可跑）
-python3 chuanshu.py selftest
-```
-
-Windows 上把 `python3` 换成 `python` 或 `py -3` 即可；也可以双击 `chuanshu.py tui` 用包装器启动。
-
-### TUI 快捷键
-
-| 按键 | 作用 |
-| --- | --- |
-| `↑` `↓` / `Tab` | 切换好友（`Shift+Tab` 反向切换） |
-| 输入文字 + `Enter` | 发送文本（支持中文输入法） |
-| **`@路径` + `Enter`** | 直接按路径发送文件/文件夹（适合粘贴路径） |
-| **拖入文件 + `Enter`** | 拖进终端窗口即自动补 `@`；可一次拖多个文件一起发 |
-| **`F2`** | **打开内置文件选择器**（无需记路径，也不弹 GUI 窗口） |
-| `F5` | 重新广播上线 |
-| `PgUp` / `PgDn` | 聊天记录翻页（整页） |
-| 鼠标滚轮 | 聊天记录上下滚动（每格 3 行） |
-| `Esc` | 清空输入行，回到普通状态栏（不影响已选好友和聊天记录） |
-| `Ctrl+X`（或 `F10` / `Ctrl+Q`） | 退出 |
-
-**文件选择器（`F2`）** 是终端内绘制的，SSH 里也能用：
-
-| 按键 | 作用 |
-| --- | --- |
-| `↑` `↓` / `PgUp` `PgDn` | 移动光标 |
-| `Enter` | 目录 → 进入；文件 → 立即发送 |
-| `Space` | 标记/取消标记（可标多个，也可以整个文件夹一起标） |
-| `F9` | 发送所有已标记项 |
-| `Backspace` | 上一级；**在 Windows 盘符根目录再按一次 = 回到「此电脑」** |
-| `Esc` | 关闭选择器 |
-
-**换盘符（Windows）**：一路 `Backspace` 到 `D:\` 这类盘符根目录时，列表第一项会变成
-`..  此电脑`，`Enter` 进去就是所有磁盘的列表（`C:\`、`D:\` …，`U盘` 之类的可移动磁盘也会列出），
-选一个 `Enter` 即可进去；想标记文件也不会误标记磁盘本身。这样不再被“只能在自己那块盘里转”卡住。
-
-发送文件/文件夹的另一种写法（在 TUI 输入行里直接敲）：
-
-```
-@D:\报告\季度总结.pdf
-@/home/u/照片 "/home/u/我的 文档"
-```
-
-`@` 后面整段会被当成路径列表：先尝试“整段就是一个存在的路径”（所以带空格也不用加引号），
-再按空格/引号拆分；路径不存在时会在底部提示，不会误发。
-
-**把文件直接拖进终端窗口**也行（Windows Terminal / conhost / 大多数 Linux 终端都支持）：
-
-- 拖进来的一段路径会被识别成“磁盘上真实存在的文件/文件夹”，**自动补上 `@`**，
-  不用自己敲前缀；含空格的路径会自动加引号。
-- **一次拖多个文件**：每个都会被识别，最后变成一条 `@a.txt @b.pdf "c d.pdf"`，
-  按一次 `Enter` 就把它们**一起发出去**（同一会话同一个传输批次）。
-- 想“说一句话 + 发几个文件”时，可以先打字再拖文件：
-  `文件给你 @a.txt @b.pdf`，`Enter` 会先发文字、再依次发这几个文件。
-- 普通粘贴（一段文字、一条命令）不会被误加 `@`，只有整段确实是现存路径时才转换。
-
-> **中文输入**：Windows 下程序直接读取控制台按键事件（UTF-16），不经过代码页转换，
-> 所以中英文都不会乱码，功能键（F2、方向键）也不会变成 `<`、`H` 之类的字符。
-> 用输入法选词时按的 `Enter` 是“上屏”，上屏后再按一次 `Enter` 才会发送。
->
-> **翻页**：`PgUp`/`PgDn` 整页翻，滚轮每格 3 行；上翻时标题栏会显示 `↑N 行`，
-> 翻到顶/底会自动停住，此时收到新消息会自动回到最新。
-> Linux 下开启鼠标上报后，终端原本的“拖选复制”会失效，需要**按住 Shift 再拖选**；
-> 不想要滚轮就把 `ui.mouse_wheel` 设为 `false`（Windows 下同样适用）。
-
-> Windows 请用 Windows Terminal（或 Win10 1809+ 的控制台）。程序会自动开启 VT 转义支持。
-> 如果终端不支持，会提示改用 `chat` 模式。
->
-> Linux 下 `Ctrl+Q` 默认是终端的 XOFF 流控字符，程序已主动关闭 `IXON`，
-> 所以 `Ctrl+Q` 也能退出；`Ctrl+X` 更保险。
-
----
-
-## 二、协议分析
-
-传书从发布到现在换过一次协议。**两代协议不互通**，所以本程序按好友分别使用对应协议，
-用户无感知。
-
-### 同一个人出现多条记录时怎么显示
-
-同一个人可能被看成好几条记录，常见原因是：同一台机器同时开着两代协议（UDP 9695 与
-UDP 39900 各广播一次），或者这台机器有多块网卡（有线 / 无线 / 虚拟网卡 / VPN），
-广播从不同网卡发出来、源 IP 不一样。以前这会让人在好友列表里看到**多条同名好友**、
-产生多个会话，聊天记录也会分家。现在程序会：
-
-- 按「人」把记录**归并成一条**（`PeerGroups`，并查集）：同一代协议里 key 相同必然合并；
-  出现过相同 IP 的合并；两代协议昵称相同、平台不冲突且该昵称唯一时合并；
-- 好友列表、`discover`、聊天记录、会话都只有**一条**，只显示**一个 IP**
-  （优先选和本机同网段的，那才是广播能到达、连接也通的那个）；
-- 这台机器报过的**其它 IP 会留作备用**：主地址连不上时自动依次换其它地址重试，
-  用户无感知，不会因为选错网卡就发不出去；
-- **优先使用较高的协议（v2）** 建会话、发消息、发文件；高协议连不上（对方只开了 v1 端口）
-  时自动退回 v1，不需要你手动切；
-- 收到的消息无论从哪代协议、哪块网卡来，都记进**同一个会话**、同一条聊天记录；
-- 想强行用某个协议时仍然可以：`--proto v1` / `--proto v2` 会先按指定的协议试。
-- `discover` 的「协议」列会写成 `v2+v1`，表示这个人两代协议都在线。
-
-> 故意保守的地方：只有当昵称在两代协议里都**唯一**、且平台不冲突时才按昵称合并，
-> 所以「两个同名的人各开一台机器」不会被误并成一条。
-
-### 版本与协议对应关系
-
-从 Ubuntu Kylin / openKylin 软件源实际下载 deb 包核对（`dpkg-deb -x` 后看二进制里的
-字符串与反汇编常量）得到下表：
-
-| 版本 | 发布时间 | 协议 | 发现端口 | 传输端口 |
+| 协议标识 | 显示名称 | 兼容客户端 | 默认端口 | 说明 |
 | --- | --- | --- | --- | --- |
-| 1.1.22kord3+1 | 2021-04 | v1 | UDP 9695 | TCP 9696 |
-| 1.1.23 | 2021-06 | v1 | UDP 9695 | TCP 9696 |
-| 1.1.24（GitHub 源码） | 2021-07 | v1 | UDP 9695 | TCP 9696 |
-| **1.1.25** | 2021-11 | **v2** | UDP 39900 | TCP 39901 |
-| 1.3.0~rc15 | 2022-03 | v2 | UDP 39900 | TCP 39901 |
-| 1.3.0-0k2 | 2022-11 | v2 | UDP 39900 | TCP 39901 |
-| 1.3.1.2-ok*（openKylin 2.0） | 2023-08 起 | v2 | UDP 39900 | TCP 39901 |
-
-判断依据：
-- 1.1.22 / 1.1.23 的二进制里能查到 `A0A1`/`A0B1`/`B0B1` 等协议字，
-  反汇编里出现常量 `0x25df`/`0x25e0`（= 9695/9696）。
-- 从 1.1.25 起二进制里变成 `body_size`/`file_stat`/`file_type` 等头部键，
-  反汇编里出现 `0x9bdc`/`0x9bdd`（= 39900/39901），并且多了 SQLite 聊天数据库
-  `kylin-ipmsg.db` 与 `~/.config/ipmsg/Config.ini`。
-
-### v1 协议（传书 1.1.22 ~ 1.1.24）
-
-**发现（UDP 9695）**
-
-```
-报文 = 1 字节类型 + UTF-8 文本
-类型：0x01 广播上线   0x02 单播应答   0x03 下线
-文本：kylin-ipmsg <用户名> <主机名> <MAC> <平台>
-      例：kylin-ipmsg Zhang kylin-pc 00:11:22:33:44:55 Linux
-```
-
-- 收到 `0x01` 时，把对方加入好友列表，并回一个 `0x02`（内容是**自己的**签名）。
-- 官方每 60 秒广播一次；本程序默认 5 秒（`hello_interval`），并在直连前补发一次单播。
-- 用户名/主机名里不能有空格（官方用空格分隔字段）。
-
-**传输（TCP 9696）**
-
-一次 TCP 连接可以反复使用，消息和文件都走这条连接。所有数字都是 **9 位十六进制**。
-
-| 用途 | 报文 |
-| --- | --- |
-| 自报身份 | `A0B1` + 本机签名（**无长度前缀**） |
-| 对方就绪 | `B0B1` + 对方签名（**无长度前缀**） |
-| 文本 | `A0A1` + 长度(9) + UTF-8 正文 + `A0A9` |
-| 文件头 | `A0A2` + 总长度(9) + 本文件长度(9) + 文件名长度(9) + 文件名(UTF-8) |
-| 文件数据 | 直接跟在文件头后面，长度为“本文件长度” |
-| 目录头 | `A0A3` + 目录名长度(9) + 相对目录名(UTF-8) |
-| 单文件收妥 | `A0A7`（接收方 → 发送方，发送方收到后才发下一个文件） |
-| 单目录建好 | `A0A8`（接收方 → 发送方） |
-| 本次结束 | `A0A9` |
-| 取消 | `A0FF` |
-
-要点：
-- 握手是“客户端先发 `A0B1`，服务端回 `B0B1`”。签名没有长度字段，官方用 `readAll()`
-  直接读，所以**必须一次性 write 整包**，否则会被拆包解析错。
-- 传目录时先发根目录 `xxx`，再发 `xxx/sub`，再发文件 `xxx/sub/a.txt`，
-  路径都相对于“选中目录的父目录”，用 `/` 分隔。
-- 没有总大小校验，也没有断点续传。
-
-### v2 协议（传书 1.1.25 及以后）
-
-**发现（UDP 39900）**
-
-```
-报文 = 1 字节类型 + UTF-8 文本
-类型：0x01 广播上线   0x04 下线
-文本：kylin-ipmsg <UUID> <本机IP> <TCP端口> <昵称> <平台>
-      例：kylin-ipmsg 3f2b...e1 192.168.1.5 39901 张三 Linux
-```
-
-- 官方每 3 秒广播一次，20 秒收不到就置为离线（本程序默认 5 秒广播、60 秒超时）。
-- 对方监听地址取自广播里的 `<本机IP>:<TCP端口>`（官方只监听第一个 IPv4 地址）。
-
-**传输（TCP 39901）**
-
-每个数据包**固定 102400 字节**（100 KiB）：
-
-```
-uuid:xxx\r\n type:0\r\n body_size:123\r\n [file_stat:...] [file_type:...]
-[file_name:...] [file_total_size:...] \r\n\r\n <正文> \0\0\0...（补齐到 102400）
-```
-
-| 字段 | 说明 |
-| --- | --- |
-| `uuid` | 发送方 UUID（接收方靠它识别是谁） |
-| `type` | `0` 文本、`1` 文件、`2` 目录 |
-| `body_size` | 正文实际字节数（文本时是 **Base64 之后**的长度） |
-| `file_stat` | `info` 文件信息、`data` 数据块、`end` 结束 |
-| `file_type` | `file` / `dir` |
-| `file_name` | 文件名（目录是 `xxx.tar.gz`） |
-| `file_total_size` | 文件总大小（目录是压缩包大小） |
-
-要点：
-- **文本正文是 Base64(UTF-8)**，不是明文。传书收到后会用 `uncryptData()`（就是 Base64 解码）
-  才显示，发送时也用 `encryptData()` 先编码——从 1.1.25 起就是这样（1.1.25 / 1.3.0 的二进制里
-  都能看到 `QByteArray::toBase64/fromBase64`）。发 `321` 在线上就是 `MzIx`。
-  本程序按此编码发送；接收时自动识别，若对方发的是原始 UTF-8 也能正确显示。
-  可用 `transfer.v2_text_base64` 关掉（只在与非传书客户端互通时需要）。
-- **没有 ACK**，发送方连续发：`info` → N 个 `data` → `end`。
-- 传目录时官方先用 `tar -zcf` 打包成 `<目录名>.tar.gz`，接收方再解压。
-- 单个 `data` 包的正文上限是 102400 - 头部长度，官方取 101376。
-- 官方收发都有“一次事件只处理一个包”的实现特点（`bytesAvailable() < PACKAGE_SIZE` 就返回），
-  所以发送端每包之间要 `usleep(50000)`。本程序沿用 50ms（`packet_delay_ms`），
-  并在结尾补一个无害空包，避免最后一个包卡在对方缓冲区里。
+| `v2` | 传书 v2 | 麒麟传书 1.1.25 / 1.3.x（openKylin） | UDP 39900 / TCP 39901 | 默认首选协议，支持文本、文件、目录 |
+| `v1` | 传书 v1 | 麒麟传书 1.1.22 ~ 1.1.24 | UDP 9695 / TCP 9696 | 兼容早期传书客户端 |
+| `iptux` | iptux | iptux（信使） | UDP 2425 / TCP 2425 | 支持局域网发现、可靠文本回执、文件与目录传输 |
+| `feiq` | 飞秋 | 飞秋（FeiQ / IPMSG） | UDP 2425 / TCP 2425 | 与 iptux 共用 2425 端口自动复用监听，无冲突 |
 
 ---
 
-## 三、配置文件 `config.json`
+## 一、快速开始
 
-支持 `//`、`/* */` 注释和末尾多余逗号。命令行参数优先于配置文件。
-找不到 `config.json` 时会使用内置默认值（并提示）。
+### 1. 启动方式
 
-| 键 | 默认 | 说明 |
-| --- | --- | --- |
-| `identity.name` | 系统用户名 | 昵称，会显示在对方好友列表；不能含空格 |
-| `identity.host` | 系统主机名 | 主机名 |
-| `identity.platform` | 自动 | `Linux` / `Windows` |
-| `identity.mac` | 自动 | v1 的身份标识，留空自动取网卡 MAC |
-| `identity.uuid` | 自动 | v2 的身份标识，首次运行生成并保存 |
-| `network.v1_enabled` / `v2_enabled` | true | 是否启用对应协议 |
-| `network.v1_udp_port` / `v1_tcp_port` | 9695 / 9696 | v1 端口 |
-| `network.v2_udp_port` / `v2_tcp_port` | 39900 / 39901 | v2 端口 |
-| `network.bind_address` | `0.0.0.0` | 监听地址 |
-| `network.hello_interval` | 5 | 上线广播间隔（秒），建议 ≤ 15 |
-| `network.peer_timeout` | 60 | 多久没广播算离线（秒） |
-| `network.broadcast_addresses` | `[]` | 额外广播地址，跨网段时填 |
-| `network.unicast_hello` | true | 直连前先发单播上线 |
-| `network.announce` | true | 是否定时广播（只想收不想被发现时关掉） |
-| `receive.dir` | `~/ReceivedFiles` | 接收目录 |
-| `receive.overwrite` | false | 同名是否覆盖（否=自动改名 `name (2).ext`） |
-| `receive.max_file_mb` | 0 | 单文件大小上限，0=不限 |
-| `transfer.packet_delay_ms` | 50 | v2 每包间隔（毫秒），局域网好可降到 10~20 |
-| `transfer.tail_flush` | true | v2 结尾补空包 |
-| `transfer.ack_timeout` | 120 | v1 等 ACK 超时（秒） |
-| `transfer.connect_timeout` | 8 | TCP 连接超时（秒） |
-| `log.level` | warning | `debug`/`info`/`warning`/`error` |
-| `log.file` | 空 | 日志文件，空=输出到 stderr；TUI 模式自动写 `~/.config/chuanshu/chuanshu.log` |
-| `log.max_mb` | 2 | 单个日志文件上限（MB），超过就轮转成 `.1`/`.2`…；0=不轮转 |
-| `log.backup_count` | 3 | 保留几个历史日志，总占用约 `max_mb × (backup_count+1)` |
-| `history.enabled` | true | 是否把聊天/文件记录存到本地 SQLite |
-| `history.db` | 空 | 数据库路径，空=`~/.config/chuanshu/history.db` |
-| `history.max_rows` | 50000 | 最多保留多少条记录，超出删最旧的 |
+- **Windows（x64）**：解压 `chuanshu-win-x64.zip` 后，双击 `chuanshu.exe` 启动桌面版；或在终端运行 `.\chuanshu.cli.exe tui` 启动 TUI。
+- **Linux（x64 / ARM64）**：解压对应 `.tar.gz` 后，执行 `./chuanshu` 启动桌面版（需 X11/XWayland）；或执行 `./chuanshu.cli tui` 启动终端界面（SSH 可直接运行）。
 
-### 聊天记录
+### 2. 数据文件位置
 
-- 收发的**文本消息**和**文件/文件夹收发记录**都会写进 SQLite（`history.db`），关掉程序也不丢。
-- TUI 启动时会把历史联系人补进好友列表（**离线也显示**，灰色），切过去就能看到之前的聊天和文件记录；
-  最近 200 条从数据库读入，之后的新消息实时追加。
-- 同一个人先走 v1、后来走 v2 时，两边的记录会**合并显示在同一个会话**里（数据库里仍是两套 key）。
-- 命令行查看：
+桌面端与终端共享同一套配置、接收目录与 SQLite 历史记录。默认存放在程序所在目录：
+
+- `config.json`：配置文件（支持 `//`、`/* */` 注释与尾随逗号）
+- `ReceivedFiles/`：默认文件接收目录
+- `history.db`：本地 SQLite 聊天与文件传输记录
+- `contacts.json`：联系人备注、置顶与隐藏状态
+- `state.json`：自动生成的本机 MAC / UUID 身份
+- `chuanshu.log`：运行日志
+
+---
+
+## 二、多协议会话与默认协议
+
+- **同机多客户端区分显示**：如果同一台电脑上同时运行了不同客户端（例如同时开了官方传书和飞秋/iptux），传书plus 会将它们拆分为**独立会话**，并在联系人列表和会话标题栏标注所属协议（如 `[传书v2]`、`[iptux]`、`[飞秋]`）。
+- **多个传书plus 之间连通**：两个传书plus 客户端之间会自动识别为同一软件实例并合并为单一会话，通信时优先使用设置中指定的**默认协议**（`network.default_protocol`，可选 `v2` / `v1` / `iptux` / `feiq`）。
+- **直连 IP**：输入 IPv4 或 `IP:端口` 直连时，同样按默认协议优先尝试，失败时自动回退到其他已启用协议。
+
+---
+
+## 三、桌面端（GUI）用法
+
+1. **联系人与直连**：
+   - 左侧列表显示在线与历史联系人，每个联系人右侧带有协议标签。
+   - 顶部搜索框支持按名称、备注、IP 或协议关键字筛选；输入 IPv4 或 `IP:端口` 后按 `Enter` 或点击“直连”可直接发起会话。
+   - 右键联系人可置顶、设置本地备注昵称、查看详细资料、查看该会话历史记录或删除联系人。
+2. **发送消息与附件**：
+   - `Enter` 发送，`Shift+Enter`（或 `Ctrl+Enter`）换行。
+   - 点击“文件”/“文件夹”选择附件，或直接拖拽文件/文件夹到窗口，附件会显示在输入区并可逐项移除。
+   - 点击“截图”可调用系统截图工具或发送剪贴板图片（快捷键 `Alt+T`）。
+   - 右键消息气泡可复制、打开文件/所在目录、另存为、重新发送或删除记录。
+3. **设置与系统托盘**：
+   - 点击“设置”可修改本机昵称、**默认协议**、**关闭主窗口行为**、接收目录、历史记录及日志路径。
+   - **关闭主窗口选项**（Windows 与 Linux 均支持）：
+     - `直接关闭窗口并退出`：点击窗口关闭按钮时退出程序。
+     - `最小化到托盘（任务栏不再显示）`：点击关闭按钮时隐藏窗口并从任务栏移除，仅保留系统托盘图标；点击托盘图标或托盘菜单中的“打开传书plus”可恢复窗口，点击托盘菜单中的“退出”可彻底退出。
+   - 协议专属参数分别收纳在可折叠/展开区域中：**传书协议设置**、**iptux 协议设置**、**飞秋协议设置**。保存时会保留 `config.json` 原有注释。
+
+---
+
+## 四、终端（CLI / TUI）用法
+
+### 1. 常用命令
 
 ```bash
-chuanshu.py history              # 最近 30 条
-chuanshu.py history -n 100       # 最近 100 条
-chuanshu.py history --peer 张三   # 按好友名/内容过滤
-chuanshu.py history --json       # 给脚本用
+# 查看本机身份、默认协议、各协议端口与路径
+chuanshu.cli info
+
+# 打开交互式终端界面（TUI）
+chuanshu.cli tui
+
+# 扫描局域网在线好友（可加 --json 输出 JSON）
+chuanshu.cli discover
+chuanshu.cli discover --json
+
+# 发送文本消息（可用 --proto 指定协议：auto / v1 / v2 / iptux / feiq）
+chuanshu.cli send -t 192.168.1.20 "你好"
+chuanshu.cli send --proto feiq -t 192.168.1.20 "来自传书plus 的飞秋消息"
+chuanshu.cli send --proto iptux -t 张三 "你好 iptux"
+
+# 发送文件与文件夹
+chuanshu.cli sendfile -t 192.168.1.20 ./报告.pdf ./资料目录
+
+# 常驻后台接收模式
+chuanshu.cli serve -d ~/ReceivedFiles
+
+# 行式聊天模式（支持 /peers /to /msg /file /dir /proto /recv /quit）
+chuanshu.cli chat
+
+# 查看本地聊天与文件记录
+chuanshu.cli history -n 50 --peer 张三
+
+# 运行本机多协议收发与会话分组自检（不占用标准端口）
+chuanshu.cli selftest
 ```
 
-- 记录只保存在本机，不会上传；不想要就把 `history.enabled` 设为 `false`。
+常用全局参数：
+- `-c, --config <路径>`：指定配置文件路径
+- `--proto <auto|v1|v2|iptux|feiq>`：强制指定发送协议（默认 `auto`，遵循 `network.default_protocol`）
+- `--peer <IP[:端口]>`：额外指定单播发现地址，可重复使用（跨网段时很有用）
 
-状态文件（自动生成的 MAC/UUID）在 `~/.config/chuanshu/state.json`
-（Windows 为 `%APPDATA%\chuanshu\state.json`）。
+### 2. TUI 快捷键
 
----
-
-## 四、命令一览
-
-```
-chuanshu.py [-c 配置文件] [--proto auto|v1|v2] [--peer IP[:端口]] [--no-color] [-v] <命令>
-
-tui                     终端界面（推荐，无参数时默认）
-discover  [-w 秒] [--json]          扫描在线好友
-send      -t 好友 [-f 文件] [文本...]  发文本（省略文本则读标准输入）
-sendfile  -t 好友 路径...            发文件/文件夹
-serve     [-d 目录] [--duration 秒]   常驻接收
-chat      [-d 目录]                 行式交互（脚本友好）
-info      [--json]                  显示身份、端口、目录
-history   [-n 条数] [--peer 关键字] [--json]   查看本地聊天/文件记录
-selftest                            内置自检
-```
-
-`-t/--to` 支持三种写法：**IP**（`192.168.1.20`）、**IP:端口**（`192.168.1.20:9696`）、
-**昵称/序号**（`张三` 或 `discover` 列表里的 `1`）。
-
-`--peer 10.10.0.20` 可向指定地址发单播上线包，跨网段或同机测试时有用。
-
----
-
-## 五、兼容性与注意事项
-
-1. **端口是协议的一部分，不能动态化**。传书只往 9695/39900 广播、只在 9696/39901 上监听，
-   所以本程序的监听端口必须与协议一致，否则双方都发现不了对方。
-   程序里唯一使用“动态空闲端口”的地方是 `selftest`：它会临时向内核申请空闲端口、
-   绑在 `127.0.0.1` 上跑两个测试节点，测完立即释放，**不会占用也不会干扰本机的传书**。
-2. **和传书装在同一台机器上**：这是唯一真正的冲突点。程序刻意**不**使用
-   `SO_REUSEADDR`/`SO_REUSEPORT` 去抢端口——因为两个进程绑同一 UDP 端口时
-   （Windows 上尤其是后绑的那个）会把单播包抢走，反而让正在运行的传书“发现不到好友”。
-   所以遇到端口被占用时，程序会：
-   - 明确报错并提示“该端口通常归传书所有”；
-   - 该协议降级（收不到就用不了），其它协议继续工作；
-   - 主动发送（`send`/`sendfile`）仍然可用，因为它只用 TCP 出站连接。
-   要同机长期共存，只能改 `config.json` 的端口（代价是双方互相发现不了，适合“我主动发给你”）。
-3. **防火墙**：需要在防火墙放行 UDP 9695、39900 与 TCP 9696、39901（入站）。
-   麒麟/Windows 默认规则一般允许同网段，跨网段请自查。
-4. **同时收发**：v1 的 ACK 和文件数据共用一条 TCP 流，双方**同时**互发大文件时，
-   官方实现本身就有解析风险，建议避免对同一好友并发双向传输。
-5. **速率**：v2 受官方“一次处理一个包”的约束，默认 50ms/包 ≈ 2MB/s，
-   这是官方同款速度；局域网稳定时可以调低 `packet_delay_ms`。
-6. **中文文件名**：全程 UTF-8，中文/空格/括号都没问题；接收端会过滤 `..`、分隔符等危险路径。
-7. **自己动手验证**：`python3 chuanshu.py selftest` 会在本机用两个临时节点
-   跑完整收发（文本/文件/目录 × v1/v2），不依赖传书、不需要联网、不占用标准端口。
-
----
-
-## 六、实现说明（给要改代码的人）
-
-单文件 `chuanshu.py`，按章节组织：
-
-| 章节 | 内容 |
+| 按键 | 功能 |
 | --- | --- |
-| §1 | 工具函数（编码、路径清洗、中文宽度、tar 解压） |
-| §2 | 配置加载（JSONC 解析、默认值合并） |
-| §3 | 身份（v1 签名 / v2 UUID、MAC 生成与持久化） |
-| §4 | 好友模型 `Peer` |
-| §5 | 控制台输出（支持把输出重定向成事件给 TUI） |
-| §6 | **v1 协议**：编解码 + `V1Session`（握手、收发、ACK） |
-| §7 | **v2 协议**：`v2_pack/v2_parse` + `V2Session`（定长包、tar 目录） |
-| §8-9 | UDP 发现 + `Node` 网络引擎（独立 asyncio 线程，线程安全 API） |
-| §10-11 | 表格/宽度工具 + 命令行子命令 |
-| §12 | TUI（自定义 ANSI 渲染 + 跨平台原始按键读取） |
-| §13-14 | 自检 + 入口 |
-
-网络引擎在主线程之外跑一个 asyncio 事件循环，主线程通过
-`send_text()/send_paths()` 这类阻塞方法调用（内部用 `run_coroutine_threadsafe`），
-所以 CLI/TUI 都不需要自己处理协程。
-
-几个容易改错的地方：
-
-- **好友归并**：`PeerGroups`（§4）按「人」而非「昵称 + IP」归并——同一代协议 key 相同、
-  出现过相同 IP、或两代协议昵称唯一且平台不冲突，就并成同一个人；`peer_identity()`
-  读取归并结果作为会话身份。`Node.canonical_peer()` 把各条目映射成同一个会话对象，
-  `Node._candidates()` 决定先试哪个地址/协议（在线 → 高协议 → 最新 → 同网段 →
-  该机器报过的其它网卡地址），主地址不通会自动换下一个。
-- **拖拽识别**：`Tui.feed_keys()` / `tick_drop()` 把拖或粘进来的一段字符先攒 0.3 秒，
-  确认整段都是磁盘上现存的路径后，才交给 `Tui.insert_paths()` 自动补 `@`；
-  长路径被拆成几批也能拼起来。控制键（`Esc`、`Enter` 等）**不会被攒批延迟**。
-- **Windows 控制台尺寸**：`tui_geometry()` 取的是「可见窗口」而不是缓冲区。
-  `shutil.get_terminal_size()` 在 Windows 上返回的是缓冲区（cmd 默认 9001 行高），
-  照它铺满整屏会让内容滚出可见区，顶栏被顶掉；同时屏幕每行都留最后一格不写，
-  避免写满触发控制台自动换行。
-- **单独按 Esc**：终端里 Esc 和方向键转义序列前缀都是 `0x1B`，POSIX 解析器
-  （`KeyReader._read_posix()`）会短等一小会儿，凑不齐后续字节就当 `ESC`，
-  否则按 Esc 会一直「没反应」。
-- **聊天记录日期**：消息里同时存 `t`（时间）和 `date`（日期），`Tui._chat_lines()`
-  在日期变化处插一条 `──── 2026年11月04日 星期三 ────` 分割线，跨天会话不会混在一起。
+| `↑` / `↓` 或 `Tab` / `Shift+Tab` | 切换联系人会话（显示协议标签） |
+| 输入文字 + `Enter` | 发送文本消息 |
+| `@路径` + `Enter` 或直接拖入文件 | 发送文件或文件夹（支持多文件与含空格路径） |
+| `Ctrl+F`（或 `F2`） | 打开终端内置文件选择器（`Space` 标记，`Ctrl+S` / `F9` 发送，`Esc` 返回） |
+| `Ctrl+R`（或 `F5`） | 立即重新广播上线 |
+| `PgUp` / `PgDn` 或 `Ctrl+P` / `Ctrl+N` / 鼠标滚轮 | 翻阅历史聊天记录 |
+| `Esc` | 清空当前输入 |
+| `Ctrl+X`（或 `Ctrl+Q` / `F10`） | 退出 TUI |
 
 ---
 
-## 七、许可与免责
+## 五、配置文件（`config.json`）说明
 
-本程序为独立实现的互操作客户端，通过观察公开的软件行为与开源实现
-（UbuntuKylin/kylin-ipmsg，GPL-2.0；openKylin/kylin-ipmsg，GPL-3.0）编写，
-不包含其源码。请在你拥有或已获授权的网络中传输数据；跨单位网络使用前请确认符合
-本单位的网络安全规定。
+| 配置项 | 默认值 | 说明 |
+| --- | --- | --- |
+| `identity.name` / `host` / `platform` | 自动 | 本机昵称、主机名、平台名 |
+| `network.default_protocol` | `"v2"` | 传书plus 之间连通及直连 IP 时的默认协议（`v2`/`v1`/`iptux`/`feiq`） |
+| `network.v1_enabled` / `v2_enabled` | `true` | 是否启用传书 v1 / v2 协议 |
+| `network.v1_udp_port` / `v1_tcp_port` | `9695` / `9696` | 传书 v1 端口 |
+| `network.v2_udp_port` / `v2_tcp_port` | `39900` / `39901` | 传书 v2 端口 |
+| `network.bind_address` | `"0.0.0.0"` | 监听 IPv4 地址 |
+| `network.broadcast_addresses` | `[]` | 额外广播地址（跨网段时填写） |
+| `iptux.enabled` / `port` / `group` / `encoding` | `true` / `2425` / `""` / `"utf-8"` | iptux 协议开关、端口、分组与编码 |
+| `iptux.retry_interval_ms` / `retry_count` | `1000` / `4` | iptux 消息回执重试间隔与次数 |
+| `feiq.enabled` / `port` / `group` / `encoding` | `true` / `2425` / `""` / `"utf-8"` | 飞秋协议开关、端口、分组与编码 |
+| `feiq.retry_interval_ms` / `retry_count` | `1000` / `4` | 飞秋消息回执重试间隔与次数 |
+| `receive.dir` / `overwrite` / `max_file_mb` | `ReceivedFiles` / `false` / `0` | 接收目录、同名覆盖开关、单文件大小上限 |
+| `history.enabled` / `db` / `max_rows` | `true` / `history.db` / `50000` | 历史记录开关、数据库路径、最大条数 |
+| `ui.theme` | `"system"` | 主题：`system` / `light` / `dark` |
+| `ui.close_action` | `"exit"` | 关闭主窗口行为：`exit`（退出）或 `tray`（最小化到托盘并隐藏任务栏） |
+| `ui.mouse_wheel` | `true` | TUI 是否启用鼠标滚轮滚动 |
+
+> **防火墙提示**：局域网互通时，请确保防火墙放行对应已启用协议的入站端口（传书 v1：`9695/UDP`、`9696/TCP`；传书 v2：`39900/UDP`、`39901/TCP`；iptux / 飞秋：`2425/UDP`、`2425/TCP`）。若本机同时运行了官方传书、iptux 或飞秋，标准端口会被先启动的程序占用，可在配置中关闭冲突协议或改用不同端口。
+
+---
+
+## 六、协议扩展架构（开发者）
+
+核心项目 `src/Chuanshu.Core` 采用接口 + 基类继承设计：
+
+- `IProtocol` / `ProtocolBase`（`src/Chuanshu.Core/Protocol.cs`）：定义协议生命周期（`Start`、`Announce`、`SendAsync`、`Dispose`）与通用安全文件工具。
+- `ChuanshuProtocolBase` → `ChuanshuV1Protocol`、`ChuanshuV2Protocol`（`src/Chuanshu.Core/ChuanshuProtocol.cs`）
+- `IpmsgProtocolBase` + `IpmsgPortHub`（`src/Chuanshu.Core/IpmsgProtocol.cs`）→ `IptuxProtocol`、`FeiqProtocol`（同端口自动复用，按版本特征路由）
+
+新增协议只需实现 `IProtocol`（推荐继承 `ProtocolBase`），并在 `Node.CreateDefaultProtocols` 中注册即可。
+
+---
+
+## 七、构建与发布
+
+需要 .NET 10 SDK（Windows Native AOT 需在 Windows 上安装“使用 C++ 的桌面开发”工作负载）：
+
+```bash
+# 运行开发版
+dotnet run --project src/Chuanshu
+dotnet run --project src/Chuanshu.Cli -- --help
+dotnet run --project src/Chuanshu.Cli -- selftest
+
+# 发布 Windows x64（Native AOT）
+dotnet publish src/Chuanshu/Chuanshu.csproj -c Release -r win-x64 -p:PublishProfile=win-x64 -p:PublishAot=true
+dotnet publish src/Chuanshu.Cli/Chuanshu.Cli.csproj -c Release -r win-x64 -p:PublishAot=true -o artifacts/win-x64
+
+# 发布 Linux x64（自包含，公共运行时收进 lib/）
+dotnet publish src/Chuanshu/Chuanshu.csproj -c Release -r linux-x64 -p:PublishProfile=linux-x64
+dotnet publish src/Chuanshu.Cli/Chuanshu.Cli.csproj -c Release -r linux-x64 -p:PublishProfile=linux-x64
+
+# 发布 Linux ARM64（自包含，公共运行时收进 lib/）
+dotnet publish src/Chuanshu/Chuanshu.csproj -c Release -r linux-arm64 -p:PublishProfile=linux-arm64
+dotnet publish src/Chuanshu.Cli/Chuanshu.Cli.csproj -c Release -r linux-arm64 -p:PublishProfile=linux-arm64
+```
+
+发布产物输出在 `artifacts/<平台>/` 目录。
