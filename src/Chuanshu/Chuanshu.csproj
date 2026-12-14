@@ -1,0 +1,38 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <OutputType Condition="'$(RuntimeIdentifier)' == 'win-x64'">WinExe</OutputType>
+    <Product>传书plus</Product>
+    <ApplicationIcon>tray.ico</ApplicationIcon>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>chuanshu</AssemblyName>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <PublishAot Condition="'$(RuntimeIdentifier)' == 'win-x64'">true</PublishAot>
+    <OptimizationPreference>Size</OptimizationPreference>
+    <IlcOptimizationPreference>Size</IlcOptimizationPreference>
+    <BuiltInComInteropSupport>false</BuiltInComInteropSupport>
+    <DebuggerSupport>false</DebuggerSupport>
+    <StackTraceSupport>false</StackTraceSupport>
+    <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
+    <SatelliteResourceLanguages>zh-Hans</SatelliteResourceLanguages>
+    <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Chuanshu.Tests" />
+    <PackageReference Include="Avalonia.Angle.Windows.Natives" Version="2.1.27548.20260419" ExcludeAssets="native" />
+    <PackageReference Include="Avalonia.Desktop" Version="12.2.1" />
+    <PackageReference Include="Avalonia.Themes.Fluent" Version="12.2.1" />
+    <EmbeddedResource Include="tray.ico" LogicalName="Chuanshu.TrayIcon" />
+    <ProjectReference Include="../Chuanshu.Core/Chuanshu.Core.csproj" />
+    <None Include="../../config.json" Link="config.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <Target Name="ArrangeLinuxRootLayout" AfterTargets="Publish" Condition="$(RuntimeIdentifier.StartsWith('linux')) And $([System.IO.Path]::GetFileName($([System.IO.Path]::TrimEndingDirectorySeparator('$(PublishDir)')))) == 'lib'">
+    <PropertyGroup>
+      <_LinuxRootDir>$([System.IO.Path]::GetDirectoryName($([System.IO.Path]::TrimEndingDirectorySeparator('$(PublishDir)'))))</_LinuxRootDir>
+    </PropertyGroup>
+    <Copy SourceFiles="$(PublishDir)config.json" DestinationFiles="$(_LinuxRootDir)/config.json" SkipUnchangedFiles="true" Condition="Exists('$(PublishDir)config.json')" />
+    <Delete Files="$(PublishDir)config.json" Condition="Exists('$(PublishDir)config.json')" />
+    <Exec Command="ln -sfn lib/$(AssemblyName) &quot;$(_LinuxRootDir)/$(AssemblyName)&quot;" Condition="$([MSBuild]::IsOSPlatform('Linux'))" />
+  </Target>
+</Project>
