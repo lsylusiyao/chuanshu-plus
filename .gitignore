@@ -11,3 +11,7 @@ __pycache__/
 .vscode/
 .idea/
 *.swp
+
+bin/
+obj/
+artifacts/

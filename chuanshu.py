@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""chuanshu.py —— 麒麟传书（kylin-ipmsg）兼容的命令行客户端
+"""chuanshu.py —— 传书（kylin-ipmsg）兼容的命令行客户端
 
 支持与麒麟系统上安装的「传书 / kylin-ipmsg」互相收发消息、文件、文件夹，
 并支持局域网内好友自动发现。纯标准库实现，Windows / Linux (x64, ARM64) 通用。
@@ -5619,7 +5619,7 @@ def ensure_event_loop_policy():
 
 
 def build_parser():
-    desc = ("麒麟传书（kylin-ipmsg）命令行客户端：与麒麟系统上的「传书」互相收发消息、文件、"
+    desc = ("传书（kylin-ipmsg）命令行客户端：与麒麟系统上的「传书」互相收发消息、文件、"
             "文件夹，并支持局域网好友发现。")
     p = argparse.ArgumentParser(prog="chuanshu", description=desc,
                                 formatter_class=argparse.RawDescriptionHelpFormatter,

@@ -1,5 +1,5 @@
 // ===========================================================================
-//  chuanshu.py 配置文件（支持 // 与 /* */ 注释，以及末尾多余逗号）
+//  传书plus 配置文件（支持 // 与 /* */ 注释，以及末尾多余逗号）
 //  修改后重新运行程序即可生效；命令行参数优先级高于本文件。
 // ===========================================================================
 {
@@ -25,6 +25,10 @@
     },
 
     "network": {
+        // 多个传书plus 客户端之间连通以及直连 IP 时优先使用的默认协议：fast / v2 / v1 / iptux / feiq
+        // fast 为高速传输协议（无 50ms 限速与压缩开销，同步文件/文件夹创建和修改时间），对旧客户端自动向下兼容
+        "default_protocol": "fast",
+
         // 同时兼容两代传书协议：v1 = 1.1.22~1.1.24，v2 = 1.1.25/1.3.x
         // 如果单位里全是新版本，可以把 v1_enabled 设为 false。
         "v1_enabled": true,
@@ -57,8 +61,60 @@
         "announce": true
     },
 
+    "fast": {
+        // 传书plus 专用高速文件/文件夹传输协议（与官方传书 v1/v2、iptux、飞秋自动向下兼容）
+        "enabled": true,
+
+        // 高速协议局域网发现 UDP 端口与流式传输 TCP 端口
+        "udp_port": 39902,
+        "tcp_port": 39903,
+
+        // 流式读写缓冲区大小（KiB，范围 64~4096）
+        "buffer_kb": 256
+    },
+
+    "iptux": {
+        // 是否启用 iptux 协议（兼容 iptux / 飞鸽传书 IPMsg 客户端）
+        "enabled": true,
+
+        // iptux 协议的 UDP 与 TCP 端口（官方默认 2425）
+        "port": 2425,
+
+        // 所属分组名称（会显示在对方 iptux 好友列表的分组中，可留空）
+        "group": "",
+
+        // 字符编码（现代 iptux 默认 utf-8）
+        "encoding": "utf-8",
+
+        // 发送消息等待对方确认的重试间隔（毫秒）
+        "retry_interval_ms": 1000,
+
+        // 发送消息等待确认的最大重试次数
+        "retry_count": 4
+    },
+
+    "feiq": {
+        // 是否启用飞秋（FeiQ / IPMSG）协议；与 iptux 共用 2425 端口时自动复用监听，无冲突
+        "enabled": true,
+
+        // 飞秋协议的 UDP 与 TCP 端口（官方默认 2425）
+        "port": 2425,
+
+        // 所属分组名称（会显示在对方飞秋好友列表的分组中，可留空）
+        "group": "",
+
+        // 字符编码（默认 utf-8）
+        "encoding": "utf-8",
+
+        // 发送消息等待对方确认的重试间隔（毫秒）
+        "retry_interval_ms": 1000,
+
+        // 发送消息等待确认的最大重试次数
+        "retry_count": 4
+    },
+
     "receive": {
-        // 接收目录，留空 = ~/ReceivedFiles
+        // 接收目录，C# 版留空时使用程序目录下的 ReceivedFiles，Python 版使用 ~/ReceivedFiles
         // Windows 下例如 "D:\\传书接收"（注意反斜杠要写两次）
         "dir": "",
 
@@ -97,8 +153,7 @@
         // 是否把聊天消息和收发文件记录保存到本地 SQLite
         "enabled": true,
 
-        // 数据库路径，留空 = ~/.config/chuanshu/history.db
-        // Windows 为 %APPDATA%\chuanshu\history.db
+        // 数据库路径，C# 版留空时使用程序目录下的 history.db，Python 版使用用户配置目录
         "db": "",
 
         // 最多保留多少条记录；超出后自动删除最旧的
@@ -106,6 +161,12 @@
     },
 
     "ui": {
+        // C# 桌面主题：system 跟随系统，light 浅色，dark 深色。
+        "theme": "system",
+
+        // 关闭主窗口时的行为：exit 直接关闭并退出，tray 最小化到系统托盘（任务栏不再显示）
+        "close_action": "exit",
+
         "color": true,
         // 聊天记录里的时间格式（%H:%M:%S 只显示时分秒）。
         // 跨天的会话会自动插一条日期分割线，所以这里不用把日期塞进时间格式。
@@ -119,8 +180,8 @@
     "log": {
         // debug / info / warning / error
         "level": "warning",
-        // 日志文件路径，留空 = 输出到标准错误
-        // TUI 模式会自动改用 ~/.config/chuanshu/chuanshu.log（避免打乱界面）
+        // 日志路径，C# 版留空时使用程序目录下的 chuanshu.log
+        // Python 版留空时输出到标准错误，TUI 模式写入用户配置目录
         "file": "",
 
         // 单个日志文件上限（MB），超过就轮转成 chuanshu.log.1、.2 …
