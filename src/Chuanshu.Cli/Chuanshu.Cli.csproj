@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <Product>传书plus</Product>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>chuanshu.cli</AssemblyName>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <PublishAot Condition="'$(RuntimeIdentifier)' == 'win-x64'">true</PublishAot>
+    <OptimizationPreference>Size</OptimizationPreference>
+    <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
+    <SatelliteResourceLanguages>zh-Hans</SatelliteResourceLanguages>
+    <PublishReadyToRun Condition="'$(RuntimeIdentifier)' == 'linux-arm64' or '$(RuntimeIdentifier)' == 'linux-x64'">true</PublishReadyToRun>
+    <PublishSingleFile Condition="'$(RuntimeIdentifier)' == 'linux-arm64' or '$(RuntimeIdentifier)' == 'linux-x64'">false</PublishSingleFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Chuanshu.Tests" />
+    <ProjectReference Include="../Chuanshu.Core/Chuanshu.Core.csproj" />
+    <PackageReference Include="System.CommandLine" Version="2.0.2" />
+    <PackageReference Include="OpenTail.TUI" Version="1.1.0" />
+    <None Include="../../config.json" Link="config.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <Target Name="ArrangeLinuxRootLayout" AfterTargets="Publish" Condition="$(RuntimeIdentifier.StartsWith('linux')) And $([System.IO.Path]::GetFileName($([System.IO.Path]::TrimEndingDirectorySeparator('$(PublishDir)')))) == 'lib'">
+    <PropertyGroup>
+      <_LinuxRootDir>$([System.IO.Path]::GetDirectoryName($([System.IO.Path]::TrimEndingDirectorySeparator('$(PublishDir)'))))</_LinuxRootDir>
+    </PropertyGroup>
+    <Copy SourceFiles="$(PublishDir)config.json" DestinationFiles="$(_LinuxRootDir)/config.json" SkipUnchangedFiles="true" Condition="Exists('$(PublishDir)config.json')" />
+    <Delete Files="$(PublishDir)config.json" Condition="Exists('$(PublishDir)config.json')" />
+    <Exec Command="ln -sfn lib/$(AssemblyName) &quot;$(_LinuxRootDir)/$(AssemblyName)&quot;" Condition="$([MSBuild]::IsOSPlatform('Linux'))" />
+  </Target>
+</Project>
