@@ -15,8 +15,18 @@ sealed class History : IDisposable
         db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString());
         db.Open();
         limit = settings.Number("history", "max_rows", 50000);
+        if (persist)
+        {
+            try
+            {
+                using var pragma = db.CreateCommand();
+                pragma.CommandText = "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;";
+                pragma.ExecuteNonQuery();
+            }
+            catch { }
+        }
         using var cmd = db.CreateCommand();
-        cmd.CommandText = (persist ? "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;\n" : "") + """
+        cmd.CommandText = """
             CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY AUTOINCREMENT,proto TEXT NOT NULL,peer_key TEXT NOT NULL,peer_name TEXT,direction TEXT NOT NULL,kind TEXT NOT NULL,content TEXT,file_name TEXT,file_path TEXT,file_size INTEGER DEFAULT 0,ts REAL NOT NULL);
             CREATE INDEX IF NOT EXISTS idx_msg_peer ON messages(proto,peer_key,id);
             CREATE TABLE IF NOT EXISTS peers(proto TEXT NOT NULL,peer_key TEXT NOT NULL,name TEXT,host TEXT,platform TEXT,ip TEXT,port INTEGER,last_ts REAL,PRIMARY KEY(proto,peer_key));

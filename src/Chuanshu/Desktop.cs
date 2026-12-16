@@ -53,7 +53,11 @@ sealed class Desktop : Application
                 var window = new ChatWindow(node, "auto");
                 app.MainWindow = window;
                 Program.InstanceLock?.Listen(() => Dispatcher.UIThread.Post(window.Restore));
-                Dispatcher.UIThread.Post(() => window.ConfigureTray(app), DispatcherPriority.Background);
+                Dispatcher.UIThread.Post(() =>
+                {
+                    try { window.ConfigureTray(app); }
+                    catch (Exception ex) { log.Write(2, $"托盘初始化失败：{ex.Message}"); }
+                }, DispatcherPriority.Background);
                 app.Exit += (_, _) => node.Dispose();
             }
             catch (Exception e)
@@ -222,8 +226,16 @@ sealed partial class ChatWindow : Window
         node.Notice += OnNotice;
         node.Message += OnMessage;
         Activated += (_, _) => ReadSelected();
+        bool openedOnce = false;
         Opened += async (_, _) =>
         {
+            if (openedOnce)
+            {
+                Refresh();
+                ReadSelected();
+                return;
+            }
+            openedOnce = true;
             try { node.Start(); Refresh(); timer.Start(); }
             catch (Exception ex) { await Dialogs.Message("传书plus 启动失败", ex.Message).ShowDialog(this); RequestExit(); }
         };

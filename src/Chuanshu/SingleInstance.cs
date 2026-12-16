@@ -41,23 +41,32 @@ sealed class SingleInstance : IDisposable
         string name = string.IsNullOrWhiteSpace(customName) ? DefaultPipeName() : customName;
         if (OperatingSystem.IsWindows())
         {
-            var mutex = new Mutex(false, $"Local\\{name}");
-            bool acquired;
+            Mutex? mutex = null;
             try
             {
-                acquired = mutex.WaitOne(0, false);
+                mutex = new Mutex(false, $"Local\\{name}");
+                bool acquired;
+                try
+                {
+                    acquired = mutex.WaitOne(0, false);
+                }
+                catch (AbandonedMutexException)
+                {
+                    // Previous instance crashed or was force-killed; Windows granted us ownership.
+                    acquired = true;
+                }
+                if (!acquired)
+                {
+                    mutex.Dispose();
+                    return null;
+                }
+                return new SingleInstance(name, mutex, null);
             }
-            catch (AbandonedMutexException)
+            catch (UnauthorizedAccessException)
             {
-                // Previous instance crashed or was force-killed; Windows granted us ownership.
-                acquired = true;
-            }
-            if (!acquired)
-            {
-                mutex.Dispose();
+                mutex?.Dispose();
                 return null;
             }
-            return new SingleInstance(name, mutex, null);
         }
         else
         {
@@ -69,7 +78,7 @@ sealed class SingleInstance : IDisposable
                 CleanupStaleLinuxSocket(name);
                 return new SingleInstance(name, null, stream);
             }
-            catch (IOException)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 return null;
             }

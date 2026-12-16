@@ -13,6 +13,7 @@ sealed class Node : IProtocolHost, IDisposable
     readonly CancellationTokenSource stop = new();
     readonly List<Task> workers = [];
     readonly object lifecycle = new();
+    int started;
     public event Action<Entry>? Message;
     public event Action<string>? Notice;
     public long Revision;
@@ -252,6 +253,7 @@ sealed class Node : IProtocolHost, IDisposable
 
     public void Start()
     {
+        if (Interlocked.Exchange(ref started, 1) != 0) return;
         Directory.CreateDirectory(Config.Inbox);
         var bind = IPAddress.Parse(Config.Value("network", "bind_address", "0.0.0.0"));
         foreach (var protocol in Protocols.Where(p => p.IsEnabled))
