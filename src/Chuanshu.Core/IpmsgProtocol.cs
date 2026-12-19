@@ -324,6 +324,7 @@ abstract class IpmsgProtocolBase(Settings settings) : ProtocolBase(settings)
         return "";
     }
 
+    internal string? LastReceiveError { get; private set; }
     internal string DefaultConfiguredProtocol => Config.DefaultProtocol;
     internal int AckTimeoutMs => Config.Number("transfer", "ack_timeout", 120) * 1000;
     internal void NotifyHost(string msg) => Host?.Notify(msg);
@@ -671,7 +672,13 @@ abstract class IpmsgProtocolBase(Settings settings) : ProtocolBase(settings)
             string entry = bell >= 0 ? extra[index..bell] : extra[index..];
             index = bell >= 0 ? bell + 1 : extra.Length;
             if (index < extra.Length && extra[index] == ':') index++;
-            if (string.IsNullOrWhiteSpace(entry)) continue;
+            if (string.IsNullOrWhiteSpace(entry))
+            {
+                // 某些实现用多个 \a 或 "\a:" 连续分隔，跳过这些空条目
+                while (index < extra.Length && (extra[index] == '\a' || extra[index] == ':' || char.IsWhiteSpace(extra[index])))
+                    index++;
+                continue;
+            }
             if (TryParseFileInfoEntry(entry, out var info)) list.Add(info);
         }
         return list;
@@ -735,7 +742,9 @@ abstract class IpmsgProtocolBase(Settings settings) : ProtocolBase(settings)
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
-                Host?.Notify($"{DisplayName} 接收 {item.Name} 失败 · {ex.Message}");
+                string detail = $"{DisplayName} 接收 {item.Name} 失败 · {ex.Message}";
+                Host?.Notify(detail);
+                LastReceiveError = detail;
             }
         }
     }
@@ -782,12 +791,15 @@ abstract class IpmsgProtocolBase(Settings settings) : ProtocolBase(settings)
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(Config.Number("transfer", "connect_timeout", 8)));
         await client.ConnectAsync(peer.Ip, peer.Port > 0 ? peer.Port : DefaultPort, timeout.Token);
-
         using var stream = client.GetStream();
         stream.ReadTimeout = AckTimeoutMs;
         var req = BuildPacket(NextPacketNo(), IPMSG_FILEATTACHOPT | IPMSG_GETDIRFILES, $"{packetNo:x}:{item.FileId:x}:0");
         await stream.WriteAsync(req, ct);
+        await ReceiveDirectoryStreamAsync(stream, peer, item.Name, enc, ct);
+    }
 
+    internal async Task ReceiveDirectoryStreamAsync(Stream stream, Peer peer, string itemName, Encoding enc, CancellationToken ct)
+    {
         var stage = Directory.CreateDirectory(Path.Combine(Config.Inbox, ".cs_dir_" + Guid.NewGuid()));
         try
         {
@@ -798,95 +810,93 @@ abstract class IpmsgProtocolBase(Settings settings) : ProtocolBase(settings)
                 var dirStack = new Stack<string>();
                 string currentDir = stage.FullName;
                 int depth = 0;
+                int totalRead = 0;
+                var tail = new Queue<byte>();
+
+                void Keep(byte[] data, int offset, int count)
+                {
+                    for (int q = 0; q < count; q++)
+                    {
+                        tail.Enqueue(data[offset + q]);
+                        if (tail.Count > 48) tail.Dequeue();
+                    }
+                }
+
+                byte[] ReadExact(int count, bool keepInTail)
+                {
+                    var data = new byte[count];
+                    int n = 0;
+                    while (n < count)
+                    {
+                        int r = stream.Read(data, n, count - n);
+                        if (r <= 0) throw new EndOfStreamException();
+                        if (keepInTail) Keep(data, n, r);
+                        n += r;
+                        totalRead += r;
+                    }
+                    return data;
+                }
+
+                void CopyExact(Stream target, long size)
+                {
+                    var block = new byte[65536];
+                    long rem = size;
+                    while (rem > 0)
+                    {
+                        int n = stream.Read(block, 0, (int)Math.Min(rem, block.Length));
+                        if (n <= 0) throw new EndOfStreamException();
+                        target.Write(block, 0, n);
+                        totalRead += n;
+                        rem -= n;
+                    }
+                }
+
+                void Skip(long size)
+                {
+                    var block = new byte[8192];
+                    long rem = size;
+                    while (rem > 0)
+                    {
+                        int n = stream.Read(block, 0, (int)Math.Min(rem, block.Length));
+                        if (n <= 0) throw new EndOfStreamException();
+                        totalRead += n;
+                        rem -= n;
+                    }
+                }
+
+                string TailHex() => Convert.ToHexString(tail.ToArray());
 
                 while (true)
                 {
-                    var prefix = new byte[5];
-                    stream.ReadExactly(prefix);
-                    if (prefix[4] != (byte)':') throw new InvalidDataException($"{DisplayName} 目录头格式错误");
+                    byte[] prefix;
+                    try
+                    {
+                        prefix = ReadExact(5, true);
+                    }
+                    catch (EndOfStreamException)
+                    {
+                        throw new EndOfStreamException($"目录流提前结束（已读 {totalRead} 字节，最近数据 {TailHex()}）");
+                    }
+                    if (!IsHexChars(prefix, 0, 4) || prefix[4] != (byte)':')
+                    {
+                        throw new InvalidDataException(
+                            $"{DisplayName} 目录头格式错误（已读 {totalRead} 字节，收到 {Convert.ToHexString(prefix)}，最近数据 {TailHex()}）");
+                    }
                     int headSize = int.Parse(Encoding.ASCII.GetString(prefix, 0, 4), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture);
-                    if (headSize < 5 || headSize > 65536) throw new InvalidDataException($"{DisplayName} 目录头长度无效");
-                    var restBytes = new byte[headSize - 5];
-                    stream.ReadExactly(restBytes);
+                    if (headSize < 5 || headSize > 65536)
+                        throw new InvalidDataException($"{DisplayName} 目录头长度无效（{headSize}，已读 {totalRead} 字节）");
+                    var restBytes = ReadExact(headSize - 5, true);
                     string headerBody = DecodePayload(restBytes, 0, restBytes.Length, enc);
-
-                    var nameBuilder = new StringBuilder();
-                    int i = 0;
-                    while (i < headerBody.Length)
-                    {
-                        if (headerBody[i] == ':')
-                        {
-                            if (i + 1 < headerBody.Length && headerBody[i + 1] == ':')
-                            {
-                                nameBuilder.Append(':');
-                                i += 2;
-                                continue;
-                            }
-                            i++;
-                            break;
-                        }
-                        nameBuilder.Append(headerBody[i++]);
-                    }
-                    var fields = headerBody[i..].Split(':');
-                    if (fields.Length < 2) throw new InvalidDataException($"{DisplayName} 目录头字段不足");
-                    long size = long.Parse(fields[0], NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture);
-                    uint attr = uint.Parse(fields[1], NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture);
-                    long entryMtime = 0, entryCtime = 0;
-                    for (int k = 2; k < fields.Length; k++)
-                    {
-                        if (fields[k].StartsWith("11=", StringComparison.Ordinal) &&
-                            long.TryParse(fields[k][3..], NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out long mtVal))
-                            entryMtime = mtVal;
-                        else if (fields[k].StartsWith("14=", StringComparison.Ordinal) &&
-                            long.TryParse(fields[k][3..], NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out long ctVal))
-                            entryCtime = ctVal;
-                    }
-                    uint mode = attr & 0xFFu;
-                    string name = nameBuilder.ToString();
-
-                    if (mode == IPMSG_FILE_RETPARENT)
-                    {
-                        if (dirStack.Count > 0) currentDir = dirStack.Pop();
-                        depth--;
-                        if (depth <= 0) break;
-                        continue;
-                    }
-                    if (mode == IPMSG_FILE_DIR)
-                    {
-                        string nextDir = SafePath(currentDir, name);
-                        Directory.CreateDirectory(nextDir);
-                        dirTimes.Add((Path.GetRelativePath(stage.FullName, nextDir), entryCtime, entryMtime));
-                        dirStack.Push(currentDir);
-                        currentDir = nextDir;
-                        depth++;
-                        continue;
-                    }
-                    if (mode == IPMSG_FILE_REGULAR)
-                    {
-                        expanded = checked(expanded + size);
-                        CheckSize(expanded);
-                        string filePath = SafePath(currentDir, name);
-                        using (var f = new FileStream(filePath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                            CopyStream(stream, f, size);
-                        ApplyTimestampsUnixSeconds(filePath, isDir: false, entryCtime, entryMtime);
-                    }
-                    else if (size > 0)
-                    {
-                        var skip = new byte[Math.Min(size, 8192)];
-                        long rem = size;
-                        while (rem > 0)
-                        {
-                            int n = stream.Read(skip, 0, (int)Math.Min(rem, skip.Length));
-                            if (n == 0) throw new EndOfStreamException();
-                            rem -= n;
-                        }
-                    }
+                    if (!TryProcessHeader(headerBody, ref currentDir, dirStack, ref depth, ref expanded, dirTimes, stage.FullName, CopyExact, Skip))
+                        throw new InvalidDataException(
+                            $"{DisplayName} 目录头格式错误（正文 {Convert.ToHexString(restBytes, 0, Math.Min(restBytes.Length, 48))}）");
+                    if (depth <= 0) break;
                 }
             }, ct);
 
             var roots = stage.GetFileSystemInfos();
             if (roots.Length != 1 || roots[0] is not DirectoryInfo)
-                throw new InvalidDataException($"{DisplayName} 目录内容异常：{item.Name}");
+                throw new InvalidDataException($"{DisplayName} 目录内容异常：{itemName}");
             string rootOrigName = roots[0].Name;
             string dst;
             lock (CommitGate)
@@ -905,12 +915,91 @@ abstract class IpmsgProtocolBase(Settings settings) : ProtocolBase(settings)
                 if (mapped.Length > 0 && Directory.Exists(mapped))
                     ApplyTimestampsUnixSeconds(mapped, isDir: true, ctime, mtime);
             }
-            Host!.Record(peer, "in", "file", path: dst, size: expanded);
+            Host?.Record(peer, "in", "file", path: dst, size: expanded);
         }
         finally
         {
             if (stage.Exists) stage.Delete(true);
         }
+    }
+
+    static bool IsHexChars(byte[] data, int offset, int count)
+    {
+        for (int i = 0; i < count; i++)
+        {
+            byte b = data[offset + i];
+            bool ok = b is >= (byte)'0' and <= (byte)'9' or >= (byte)'a' and <= (byte)'f' or >= (byte)'A' and <= (byte)'F';
+            if (!ok) return false;
+        }
+        return true;
+    }
+
+    bool TryProcessHeader(string headerBody, ref string currentDir, Stack<string> dirStack, ref int depth,
+        ref long expanded, List<(string RelPath, long Ctime, long Mtime)> dirTimes, string stageRoot,
+        Action<Stream, long> copyExact, Action<long> skip)
+    {
+        var nameBuilder = new StringBuilder();
+        int i = 0;
+        while (i < headerBody.Length)
+        {
+            if (headerBody[i] == ':')
+            {
+                if (i + 1 < headerBody.Length && headerBody[i + 1] == ':')
+                {
+                    nameBuilder.Append(':');
+                    i += 2;
+                    continue;
+                }
+                i++;
+                break;
+            }
+            nameBuilder.Append(headerBody[i++]);
+        }
+        var fields = headerBody[i..].Split(':');
+        if (fields.Length < 2) return false;
+        if (!long.TryParse(fields[0], NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out long size)) return false;
+        if (!uint.TryParse(fields[1], NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out uint attr)) return false;
+        long entryMtime = 0, entryCtime = 0;
+        for (int k = 2; k < fields.Length; k++)
+        {
+            if (fields[k].StartsWith("11=", StringComparison.Ordinal) &&
+                long.TryParse(fields[k][3..], NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out long mtVal))
+                entryMtime = mtVal;
+            else if (fields[k].StartsWith("14=", StringComparison.Ordinal) &&
+                long.TryParse(fields[k][3..], NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out long ctVal))
+                entryCtime = ctVal;
+        }
+        uint mode = attr & 0xFFu;
+        string name = nameBuilder.ToString();
+
+        if (mode == IPMSG_FILE_RETPARENT)
+        {
+            if (dirStack.Count > 0) currentDir = dirStack.Pop();
+            depth--;
+            return true;
+        }
+        if (mode == IPMSG_FILE_DIR)
+        {
+            string nextDir = SafePath(currentDir, name);
+            Directory.CreateDirectory(nextDir);
+            dirTimes.Add((Path.GetRelativePath(stageRoot, nextDir), entryCtime, entryMtime));
+            dirStack.Push(currentDir);
+            currentDir = nextDir;
+            depth++;
+            return true;
+        }
+        if (mode == IPMSG_FILE_REGULAR)
+        {
+            expanded = checked(expanded + size);
+            CheckSize(expanded);
+            string filePath = SafePath(currentDir, name);
+            using var f = new FileStream(filePath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            copyExact(f, size);
+            ApplyTimestampsUnixSeconds(filePath, isDir: false, entryCtime, entryMtime);
+            return true;
+        }
+        if (size > 0) skip(size);
+        return true;
     }
 
     internal bool TryServeTcpFile(NetworkStream stream, uint mode, uint packetNo, uint fileId, long offset)

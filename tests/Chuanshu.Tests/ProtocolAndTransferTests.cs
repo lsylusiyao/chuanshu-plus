@@ -298,4 +298,57 @@ public sealed class ProtocolAndTransferTests : IDisposable
         Assert.Equal("backward-compatible", File.ReadAllText(rxFile));
         Assert.InRange(Math.Abs((File.GetLastWriteTimeUtc(rxFile) - expectedMtime).TotalSeconds), 0, 2);
     }
+
+    [Theory]
+    [InlineData("feiq")]
+    [InlineData("iptux")]
+    public async Task IpmsgDirectory_MalformedStream_ReportsDiagnosticContextAndRecovers(string proto)
+    {
+        var cfgPath = Path.Combine(root.FullName, $"{proto}-bad.json");
+        File.WriteAllText(cfgPath, $$$"""{"identity":{"name":"接收端","uuid":"bad-{{{proto}}}"},"network":{"v1_enabled":false,"v2_enabled":false,"bind_address":"127.0.0.1","announce":false,"default_protocol":"{{{proto}}}"},"iptux":{"enabled":false},"feiq":{"enabled":false}}""");
+        var inbox = Directory.CreateDirectory(Path.Combine(root.FullName, $"bad-in-{proto}")).FullName;
+        using var node = new Node(new Settings(cfgPath) { Inbox = inbox }, persist: false);
+        var protoObj = (IpmsgProtocolBase)node.GetProtocol(proto)!;
+        var peer = new Peer(proto, $"{proto}:127.0.0.1", "飞秋2", "127.0.0.1", 2425, "FeiQ", "WIN-PC", Family: proto);
+        var enc = Encoding.UTF8;
+
+        // 1) 坏流：根条目之后出现非法头 "ZZZZ"
+        string rootBody = "样本:0:2:14=65c7a000:16=65c7a000:";
+        int rootTotal = 5 + Encoding.UTF8.GetByteCount(rootBody);
+        byte[] bad = [.. Encoding.ASCII.GetBytes($"{rootTotal:x4}:"), .. Encoding.UTF8.GetBytes(rootBody), .. Encoding.ASCII.GetBytes("ZZZZ:junk")];
+        using var badStream = new MemoryStream(bad);
+        var ex = await Assert.ThrowsAsync<InvalidDataException>(() =>
+            protoObj.ReceiveDirectoryStreamAsync(badStream, peer, "样本", enc, CancellationToken.None));
+        Assert.Contains("目录头格式错误", ex.Message);
+        Assert.Contains("已读", ex.Message);
+        Assert.Contains("5A5A5A5A", ex.Message); // 收到的非法头前 5 字节 "ZZZZ:" 的十六进制
+
+        // 2) 同一协议对象之后收到正常目录流应能正常接收
+        byte[] ok = BuildFeiqDirStream("样本", ("中文文件.txt", Encoding.UTF8.GetBytes("hello-feiq-2")));
+        using var okStream = new MemoryStream(ok);
+        await protoObj.ReceiveDirectoryStreamAsync(okStream, peer, "样本", enc, CancellationToken.None);
+
+        string received = Path.Combine(inbox, "样本", "中文文件.txt");
+        Assert.True(File.Exists(received));
+        Assert.Equal("hello-feiq-2", File.ReadAllText(received));
+    }
+
+    static byte[] BuildFeiqDirStream(string rootName, (string Name, byte[] Data) file)
+    {
+        using var ms = new MemoryStream();
+        void WriteEntry(string name, long size, uint attr)
+        {
+            string body = $"{name}:{size:x9}:{attr}:14=65c7a000:16=65c7a000:";
+            byte[] bodyBytes = Encoding.UTF8.GetBytes(body);
+            int total = 5 + bodyBytes.Length;
+            ms.Write(Encoding.ASCII.GetBytes($"{total:x4}"));
+            ms.WriteByte((byte)':');
+            ms.Write(bodyBytes);
+        }
+        WriteEntry(rootName, 0, 2);
+        WriteEntry(file.Name, file.Data.Length, 1);
+        ms.Write(file.Data);
+        WriteEntry(".", 0, 3);
+        return ms.ToArray();
+    }
 }
