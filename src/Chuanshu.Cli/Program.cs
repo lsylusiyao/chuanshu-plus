@@ -104,7 +104,7 @@ static class Program
                 ["iptux 编码"] = cfg.Value("iptux", "encoding", "utf-8"),
                 ["飞秋端口"] = $"UDP {cfg.FeiqPort} / TCP {cfg.FeiqPort}（{(cfg.Flag("feiq", "enabled", true) ? "已启用" : "已禁用")}）",
                 ["飞秋分组"] = cfg.Value("feiq", "group", ""),
-                ["飞秋编码"] = cfg.Value("feiq", "encoding", "utf-8"),
+                ["飞秋编码"] = cfg.Value("feiq", "encoding", "gbk"),
                 ["关闭窗口"] = cfg.CloseAction == "tray" ? "最小化到托盘" : "直接退出",
                 ["配置文件"] = cfg.ConfigPath,
                 ["接收目录"] = cfg.Inbox,

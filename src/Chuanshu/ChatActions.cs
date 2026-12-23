@@ -39,13 +39,35 @@ sealed partial class ChatWindow
         draft.Focus();
     }
 
+    static string RestartRequiredSnapshot(Settings s) => string.Join("|",
+        s.Value("network", "bind_address", "0.0.0.0"),
+        s.Flag("fast", "enabled", true), s.FastUdpPort, s.FastTcpPort,
+        s.Flag("network", "v1_enabled"), s.Port(1, "udp"), s.Port(1, "tcp"),
+        s.Flag("network", "v2_enabled"), s.Port(2, "udp"), s.Port(2, "tcp"),
+        s.Flag("iptux", "enabled", true), s.IptuxPort,
+        s.Flag("feiq", "enabled", true), s.FeiqPort,
+        s.Flag("history", "enabled"), s.Database);
+
+    static string IdentitySnapshot(Settings s) => string.Join("|",
+        s.Name, s.Value("iptux", "group", ""), s.Value("feiq", "group", ""));
+
     async Task OpenSettings()
     {
-        if (await new SettingsWindow(new Settings(), clearHistory: owner => ClearHistory(owner, null),
+        var beforeRestart = RestartRequiredSnapshot(node.Config);
+        var beforeIdentity = IdentitySnapshot(node.Config);
+        if (await new SettingsWindow(node.Config, clearHistory: owner => ClearHistory(owner, null),
                 clearCache: ClearCache).ShowDialog<bool>(this))
         {
-            closeToTray = new Settings().CloseAction == "tray";
-            status.Text = "已保存配置，网络设置需重新打开传书plus后生效";
+            node.Config.Reload();
+            Directory.CreateDirectory(node.Config.Inbox);
+            log?.Reload(node.Config);
+            closeToTray = node.Config.CloseAction == "tray";
+            if (IdentitySnapshot(node.Config) != beforeIdentity)
+                node.Announce();
+            bool needRestart = RestartRequiredSnapshot(node.Config) != beforeRestart;
+            status.Text = needRestart
+                ? "配置已保存并生效；端口、协议开关或历史数据库变更需重启后生效"
+                : "配置已保存并立即生效";
         }
     }
 

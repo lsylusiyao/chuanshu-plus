@@ -191,7 +191,7 @@ sealed class SettingsWindow : Window
             Toggle(feiqPanel, "启用飞秋协议（FeiQ / IPMSG）", "feiq", "enabled", true);
             Number(feiqPanel, "飞秋端口（UDP / TCP）", "feiq", "port", settings.FeiqPort, 1, 65535);
             Text(feiqPanel, "所属分组", "feiq", "group", "可选，显示在对方飞秋好友列表中");
-            Text(feiqPanel, "字符编码", "feiq", "encoding", "utf-8", "utf-8");
+            Text(feiqPanel, "字符编码", "feiq", "encoding", "gbk", "gbk");
             Number(feiqPanel, "消息重试间隔（毫秒）", "feiq", "retry_interval_ms", 1000, 100, 10000);
             Number(feiqPanel, "最大重试次数", "feiq", "retry_count", 4, 1, 10);
             fields.Children.Add(new Expander

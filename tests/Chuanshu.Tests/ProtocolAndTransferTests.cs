@@ -157,6 +157,122 @@ public sealed class ProtocolAndTransferTests : IDisposable
         Assert.Single(node.History.Read(10));
     }
 
+    [Fact]
+    public async Task FeiqProtocol_SendsGbkChineseTextAndFilenamesToFeiQ()
+    {
+        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+        var gbk = Encoding.GetEncoding("gb18030");
+        var inbox = Directory.CreateDirectory(Path.Combine(root.FullName, "feiq-gbk-inbox")).FullName;
+        var cfgPath = Path.Combine(root.FullName, "feiq-gbk-send.json");
+        File.WriteAllText(cfgPath, """{"identity":{"name":"本机","uuid":"local-fe"},"network":{"v1_enabled":false,"v2_enabled":false,"bind_address":"127.0.0.1","announce":false,"default_protocol":"feiq"},"iptux":{"enabled":false},"feiq":{"enabled":true,"retry_interval_ms":100,"retry_count":1}}""");
+        using var node = new Node(new Settings(cfgPath) { Inbox = inbox }, persist: false);
+        var feiq = (FeiqProtocol)node.GetProtocol("feiq")!;
+        var capPort = FreePort();
+        feiq.Start(node, IPAddress.Loopback, CancellationToken.None);
+
+        using var udp = new UdpClient(new IPEndPoint(IPAddress.Loopback, capPort));
+        var peer = node.Remember(new("feiq", $"feiq:127.0.0.1:{capPort}", "王小明", "127.0.0.1", capPort, "FeiQ", "WIN-PC", Family: "feiq"));
+
+        var srcFile = Path.Combine(root.FullName, "中文文件.txt");
+        File.WriteAllText(srcFile, "x");
+
+        // SendAsync 在无回执时抛 IOException，但报文已经发出；在后台接收捕获到的 UDP 包
+        var packets = new List<byte[]>();
+        using var stop = new CancellationTokenSource();
+        var cap = Task.Run(async () =>
+        {
+            while (!stop.IsCancellationRequested)
+            {
+                try
+                {
+                    var r = await udp.ReceiveAsync(stop.Token);
+                    lock (packets) packets.Add(r.Buffer);
+                }
+                catch { break; }
+            }
+        });
+        try { await feiq.SendAsync(peer, "中文消息测试", [], CancellationToken.None); }
+        catch (IOException) { }
+        try { await feiq.SendAsync(peer, null, [srcFile], CancellationToken.None); }
+        catch (IOException) { }
+        await Task.Delay(150);
+        stop.Cancel();
+        await cap;
+
+        Assert.NotEmpty(packets);
+        string dump = string.Join("\n---\n", packets.Select(p => gbk.GetString(p)));
+        Assert.True(packets.Any(p => gbk.GetString(p).Contains("中文消息测试")), "未找到中文消息，捕获报文：\n" + dump);
+        Assert.True(packets.Any(p => gbk.GetString(p).Contains("中文文件.txt")), "未找到文件清单，捕获报文：\n" + dump);
+        // 负载必须是 GBK 而不是 UTF-8
+        var msgPkt = packets.First(p => gbk.GetString(p).Contains("中文消息测试"));
+        Assert.DoesNotContain("中文消息测试", Encoding.UTF8.GetString(msgPkt));
+        var filePkt = packets.First(p => gbk.GetString(p).Contains("中文文件.txt"));
+        Assert.DoesNotContain("中文文件.txt", Encoding.UTF8.GetString(filePkt));
+    }
+
+    [Fact]
+    public async Task FeiqProtocol_DecodesAmbiguousGbkShortChineseAndDirectoryFilenames()
+    {
+        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+        var gbk = Encoding.GetEncoding("gb18030");
+        var inbox = Directory.CreateDirectory(Path.Combine(root.FullName, "feiq-ambig-inbox")).FullName;
+        var cfgPath = Path.Combine(root.FullName, "feiq-ambig.json");
+        File.WriteAllText(cfgPath, """{"identity":{"name":"本机","uuid":"local-ambig"},"network":{"v1_enabled":false,"v2_enabled":false,"announce":false}}""");
+        using var node = new Node(new Settings(cfgPath) { Inbox = inbox }, persist: false);
+        var feiq = (FeiqProtocol)node.GetProtocol("feiq")!;
+        feiq.Start(node, IPAddress.Loopback, CancellationToken.None);
+
+        var remote = new IPEndPoint(IPAddress.Parse("192.168.10.99"), 2425);
+        // "一小十" 在 GBK 中为 D2 BB D0 A1 CA AE，恰好全部是合法的 2 字节 UTF-8 序列！
+        // 飞秋发包不带 IPMSG_UTF8OPT（command = 288 = 0x120），必须按 GBK 解码而不是误判为 UTF-8 乱码
+        byte[] gbkAmbigMsg = [.. gbk.GetBytes("1_lbt4_10#32499#AABBCCDDEEFF#0#0#0#4001#9:20001:Admin:WIN-PC:288:一小十"), 0];
+        feiq.ProcessUdpPacket(gbkAmbigMsg, remote);
+
+        var rows = node.History.Read(10);
+        Assert.Single(rows);
+        Assert.Equal("一小十", rows[0].Body);
+
+        // 目录流中的 GBK 中文目录名与文件名（含 "一小.txt"）也必须正确解码
+        var peer = new Peer("feiq", "feiq:192.168.10.99", "Admin", "192.168.10.99", 2425, "FeiQ", "WIN-PC", Family: "feiq");
+        using var ms = new MemoryStream();
+        void WriteGbkEntry(string name, long size, uint attr)
+        {
+            string body = $"{name}:{size:x9}:{attr}:14=65c7a000:16=65c7a000:";
+            byte[] bodyBytes = gbk.GetBytes(body);
+            int total = 5 + bodyBytes.Length;
+            ms.Write(Encoding.ASCII.GetBytes($"{total:x4}:"));
+            ms.Write(bodyBytes);
+        }
+        byte[] fileData = Encoding.UTF8.GetBytes("content");
+        WriteGbkEntry("一小目录", 0, 2);
+        WriteGbkEntry("一小.txt", fileData.Length, 1);
+        ms.Write(fileData);
+        WriteGbkEntry(".", 0, 3);
+        ms.Position = 0;
+
+        await feiq.ReceiveDirectoryStreamAsync(ms, peer, "一小目录", gbk, CancellationToken.None);
+        Assert.True(File.Exists(Path.Combine(inbox, "一小目录", "一小.txt")));
+    }
+
+    [Fact]
+    public void FeiqProtocol_AutoNegotiatesUtf8WhenPeerUsesUtf8Opt()
+    {
+        var cfgPath = Path.Combine(root.FullName, "feiq-utf8-peer.json");
+        File.WriteAllText(cfgPath, """{"identity":{"name":"本机","uuid":"local-utf8-peer"},"network":{"v1_enabled":false,"v2_enabled":false,"announce":false}}""");
+        using var node = new Node(new Settings(cfgPath), persist: false);
+        var feiq = (FeiqProtocol)node.GetProtocol("feiq")!;
+        feiq.Start(node, IPAddress.Loopback, CancellationToken.None);
+
+        var remote = new IPEndPoint(IPAddress.Parse("192.168.10.100"), 2425);
+        // 带 IPMSG_UTF8OPT (0x800000 | 0x120 = 8388896) 的 UTF-8 中文消息
+        byte[] utf8Msg = [.. Encoding.UTF8.GetBytes("1_lbt4_10#32499#AABBCCDDEEFF#0#0#0#4001#9:30001:User:HOST:8388896:来自UTF8对端的你好"), 0];
+        feiq.ProcessUdpPacket(utf8Msg, remote);
+
+        var rows = node.History.Read(10);
+        Assert.Single(rows);
+        Assert.Equal("来自UTF8对端的你好", rows[0].Body);
+    }
+
     sealed class FakeCustomProtocol(Settings settings) : ProtocolBase(settings)
     {
         public override string Id => "custom";

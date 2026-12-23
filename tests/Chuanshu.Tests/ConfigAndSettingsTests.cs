@@ -121,4 +121,40 @@ public sealed class ConfigAndSettingsTests : IDisposable
         var standalone = Directory.CreateDirectory(Path.Combine(root.FullName, "standalone")).FullName;
         Assert.Equal(standalone, Settings.ResolveDataDirectory(standalone));
     }
+
+    [Fact]
+    public void Settings_SaveChanges_ReloadsLiveInstanceImmediately()
+    {
+        var cfgPath = Path.Combine(root.FullName, "live.json");
+        var dir1 = Directory.CreateDirectory(Path.Combine(root.FullName, "inbox1")).FullName;
+        var dir2 = Directory.CreateDirectory(Path.Combine(root.FullName, "inbox2")).FullName;
+        var log1 = Path.Combine(root.FullName, "one.log");
+        var log2 = Path.Combine(root.FullName, "two.log");
+        File.WriteAllText(cfgPath, $$$"""{"identity":{"name":"旧昵称"},"receive":{"dir":{{{JsonValue.Create(dir1)!.ToJsonString()}}},"overwrite":false},"network":{"default_protocol":"v2"},"ui":{"close_action":"exit"},"log":{"level":"info","file":{{{JsonValue.Create(log1)!.ToJsonString()}}}}}""");
+
+        var settings = new Settings(cfgPath);
+        var log = new ActivityLog(settings, echoToConsole: false, verbose: false, debug: false);
+        Assert.Equal(dir1, settings.Inbox);
+        Assert.Equal("旧昵称", settings.Name);
+        Assert.False(settings.Flag("receive", "overwrite", false));
+
+        settings.SaveChanges([
+            ("identity", "name", JsonValue.Create("新昵称")),
+            ("receive", "dir", JsonValue.Create(dir2)),
+            ("receive", "overwrite", JsonValue.Create(true)),
+            ("network", "default_protocol", JsonValue.Create("feiq")),
+            ("ui", "close_action", JsonValue.Create("tray")),
+            ("log", "file", JsonValue.Create(log2))
+        ]);
+        log.Reload(settings);
+        log.Write(2, "live-reloaded-entry");
+
+        Assert.Equal(dir2, settings.Inbox);
+        Assert.Equal("新昵称", settings.Name);
+        Assert.True(settings.Flag("receive", "overwrite", false));
+        Assert.Equal("feiq", settings.DefaultProtocol);
+        Assert.Equal("tray", settings.CloseAction);
+        Assert.True(File.Exists(log2));
+        Assert.Contains("live-reloaded-entry", File.ReadAllText(log2));
+    }
 }

@@ -2,23 +2,35 @@ namespace Chuanshu;
 
 sealed class ActivityLog
 {
-    readonly string path;
-    readonly int threshold;
+    string path = "";
+    int threshold;
     readonly bool echoToConsole;
-    readonly long maxBytes;
-    readonly int backups;
+    readonly bool verbose;
+    readonly bool debug;
+    long maxBytes;
+    int backups;
     readonly object gate = new();
 
     public ActivityLog(Settings settings, bool echoToConsole, bool verbose, bool debug)
     {
         this.echoToConsole = echoToConsole;
-        path = settings.LogPath;
-        threshold = debug ? 0 : verbose ? 1 : settings.Value("log", "level", "warning").ToLowerInvariant() switch
+        this.verbose = verbose;
+        this.debug = debug;
+        Reload(settings);
+    }
+
+    public void Reload(Settings settings)
+    {
+        lock (gate)
         {
-            "debug" => 0, "info" => 1, "error" => 3, _ => 2
-        };
-        maxBytes = settings.Number("log", "max_mb", 2) * 1048576L;
-        backups = Math.Max(0, settings.Number("log", "backup_count", 3));
+            path = settings.LogPath;
+            threshold = debug ? 0 : verbose ? 1 : settings.Value("log", "level", "warning").ToLowerInvariant() switch
+            {
+                "debug" => 0, "info" => 1, "error" => 3, _ => 2
+            };
+            maxBytes = settings.Number("log", "max_mb", 2) * 1048576L;
+            backups = Math.Max(0, settings.Number("log", "backup_count", 3));
+        }
     }
 
     public void Write(int level, string message)

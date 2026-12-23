@@ -103,8 +103,8 @@
         // 所属分组名称（会显示在对方飞秋好友列表的分组中，可留空）
         "group": "",
 
-        // 字符编码（默认 utf-8）
-        "encoding": "utf-8",
+        // 字符编码（Windows 飞秋默认使用系统 ANSI/GBK，推荐 gbk）
+        "encoding": "gbk",
 
         // 发送消息等待对方确认的重试间隔（毫秒）
         "retry_interval_ms": 1000,

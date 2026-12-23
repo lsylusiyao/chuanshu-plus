@@ -32,7 +32,7 @@ sealed class Settings
     public static string DataPath(string path) => path.StartsWith("~/") || path.StartsWith(@"~\")
         ? Expand(path)
         : Path.GetFullPath(path, DataDirectory);
-    readonly JsonNode config;
+    volatile JsonNode config;
     public string ConfigPath { get; }
 
     internal static JsonObject ReadConfig(string path) => File.Exists(path)
@@ -70,6 +70,22 @@ sealed class Settings
             File.Move(temporary, ConfigPath, true);
         }
         finally { File.Delete(temporary); }
+        Reload();
+    }
+
+    public void Reload()
+    {
+        config = ReadConfig(ConfigPath);
+        ApplyConfig();
+    }
+
+    void ApplyConfig()
+    {
+        string Identity(string key, string fallback) => string.Join("_", Value("identity", key, fallback).Replace(':', '_').Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+        Name = Identity("name", Environment.UserName);
+        Host = Identity("host", Environment.MachineName);
+        Platform = Identity("platform", OperatingSystem.IsWindows() ? "Windows" : "Linux");
+        Inbox = ResolvePath(Value("receive", "dir", ""), "ReceivedFiles", "文件接收目录", directory: true);
     }
 
     static byte[] ReadTemplate()
@@ -80,13 +96,13 @@ sealed class Settings
         return buffer.ToArray();
     }
 
-    public string Name { get; }
-    public string Host { get; }
-    public string Platform { get; }
+    public string Name { get; private set; } = "";
+    public string Host { get; private set; } = "";
+    public string Platform { get; private set; } = "";
     public string Mac { get; }
     public string Uuid { get; }
     public string Signature => $"kylin-ipmsg {Name} {Host} {Mac} {Platform}";
-    public string Inbox { get; set; }
+    public string Inbox { get; set; } = "";
     public string Database => ResolvePath(Value("history", "db", ""), "history.db", "历史数据库");
     public string LogPath => ResolvePath(Value("log", "file", ""), "chuanshu.log", "日志文件");
 
@@ -140,11 +156,7 @@ sealed class Settings
         ConfigPath = Path.GetFullPath(path ?? DataPath("config.json"));
         if (path != null && !File.Exists(ConfigPath)) throw new FileNotFoundException(ConfigPath);
         config = ReadConfig(ConfigPath);
-        string Identity(string key, string fallback) => string.Join("_", Value("identity", key, fallback).Replace(':', '_').Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
-        Name = Identity("name", Environment.UserName);
-        Host = Identity("host", Environment.MachineName);
-        Platform = Identity("platform", OperatingSystem.IsWindows() ? "Windows" : "Linux");
-        Inbox = ResolvePath(Value("receive", "dir", ""), "ReceivedFiles", "文件接收目录", directory: true);
+        ApplyConfig();
         var mac = Value("identity", "mac", "auto");
         var uuid = Value("identity", "uuid", "auto");
         if (mac == "auto" || uuid == "auto")

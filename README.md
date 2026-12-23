@@ -130,7 +130,7 @@ chuanshu.cli selftest
 | `network.broadcast_addresses` | `[]` | 额外广播地址（跨网段时填写） |
 | `iptux.enabled` / `port` / `group` / `encoding` | `true` / `2425` / `""` / `"utf-8"` | iptux 协议开关、端口、分组与编码 |
 | `iptux.retry_interval_ms` / `retry_count` | `1000` / `4` | iptux 消息回执重试间隔与次数 |
-| `feiq.enabled` / `port` / `group` / `encoding` | `true` / `2425` / `""` / `"utf-8"` | 飞秋协议开关、端口、分组与编码 |
+| `feiq.enabled` / `port` / `group` / `encoding` | `true` / `2425` / `""` / `"gbk"` | 飞秋协议开关、端口、分组与编码 |
 | `feiq.retry_interval_ms` / `retry_count` | `1000` / `4` | 飞秋消息回执重试间隔与次数 |
 | `receive.dir` / `overwrite` / `max_file_mb` | `ReceivedFiles` / `false` / `0` | 接收目录、同名覆盖开关、单文件大小上限 |
 | `history.enabled` / `db` / `max_rows` | `true` / `history.db` / `50000` | 历史记录开关、数据库路径、最大条数 |

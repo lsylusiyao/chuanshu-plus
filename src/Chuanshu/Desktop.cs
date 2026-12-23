@@ -50,7 +50,7 @@ sealed class Desktop : Application
                 node.Notice += message => log.Write(2, message);
                 node.Message += entry => log.Write(1, $"{entry.Peer.Proto} {entry.Direction} {entry.Peer.Ip} {entry.Kind}");
                 RequestedThemeVariant = ThemeFor(settings.Value("ui", "theme", "system"));
-                var window = new ChatWindow(node, "auto");
+                var window = new ChatWindow(node, "auto", log);
                 app.MainWindow = window;
                 Program.InstanceLock?.Listen(() => Dispatcher.UIThread.Post(window.Restore));
                 Dispatcher.UIThread.Post(() =>
@@ -74,6 +74,7 @@ sealed class Desktop : Application
 sealed partial class ChatWindow : Window
 {
     readonly Node node;
+    readonly ActivityLog? log;
     readonly ContactNames names = new();
     readonly string protocol;
     readonly ListBox contacts = new() { Background = Brushes.Transparent, BorderThickness = new(0) };
@@ -113,9 +114,9 @@ sealed partial class ChatWindow : Window
         return b;
     }
     static void Place(Grid grid, Control control, int row, int col = 0) { Grid.SetRow(control, row); Grid.SetColumn(control, col); grid.Children.Add(control); }
-    public ChatWindow(Node model, string protocol)
+    public ChatWindow(Node model, string protocol, ActivityLog? log = null)
     {
-        node = model; this.protocol = protocol;
+        node = model; this.protocol = protocol; this.log = log;
         closeToTray = node.Config.CloseAction == "tray";
         node.AddOfflineContacts(names.SavedContacts());
         Title = "传书plus"; Icon = Desktop.LoadAppIcon(); Width = 920; Height = 620; MinWidth = 690; MinHeight = 470;
@@ -508,9 +509,17 @@ sealed partial class ChatWindow : Window
         async Task Rename()
         {
             var members = node.Groups().FirstOrDefault(g => g.Any(p => p.Proto == peer.Proto && p.Key == peer.Key)) ?? group;
-            var dialog = new SettingsWindow(node.Config, names.Nickname(members),
-                nickname => names.Save(members, nickname), $"{peer.Name}  ·  {peer.Ip}  ·  {protoSummary}");
-            if (await dialog.ShowDialog<bool>(this)) Refresh();
+            var nickname = await Dialogs.Prompt(this, "设置联系人昵称",
+                $"{peer.Name}  ·  {peer.Ip}  ·  {protoSummary}",
+                watermark: "留空恢复对方名称",
+                initial: names.Nickname(members),
+                allowEmpty: true,
+                maxLength: 128);
+            if (nickname != null)
+            {
+                names.Save(members, nickname);
+                Refresh();
+            }
         }
 
         var groupMenuItems = new List<MenuItem>();

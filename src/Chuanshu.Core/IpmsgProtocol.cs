@@ -293,7 +293,7 @@ abstract class IpmsgProtocolBase(Settings settings) : ProtocolBase(settings)
             ?? new UTF8Encoding(false);
     }
 
-    sealed record OfferedFile(string FullPath, bool IsDirectory, long Size, long CreatedAt);
+    sealed record OfferedFile(string FullPath, bool IsDirectory, long Size, long CreatedAt, Encoding Encoding);
     sealed record IncomingFileInfo(uint FileId, string Name, long Size, uint Attr, long Mtime = 0, long Ctime = 0);
 
     readonly ConcurrentDictionary<uint, TaskCompletionSource<bool>> pendingAcks = new();
@@ -332,21 +332,66 @@ abstract class IpmsgProtocolBase(Settings settings) : ProtocolBase(settings)
     public override bool IsEnabled => Config.Flag(ConfigSection, "enabled", true);
     public override int DefaultPort => Config.Number(ConfigSection, "port", 2425);
     protected string MyGroup => Config.Value(ConfigSection, "group", "");
-    protected Encoding MyEncoding => ResolveEncoding(Config.Value(ConfigSection, "encoding", "utf-8"));
+    /// <summary>
+    /// 本机发送报文所用编码。默认跟随配置；飞秋/iptux 覆写为「系统 ANSI 代码页（中文 Windows 为 GBK）」，
+    /// 因为它们的老版本按本地 ANSI 收发中文，而不是 UTF-8。
+    /// </summary>
+    protected virtual Encoding MyEncoding
+    {
+        get
+        {
+            string configured = Config.Value(ConfigSection, "encoding", "utf-8");
+            return ResolveEncoding(configured);
+        }
+    }
+
+    /// <summary>
+    /// 对端（未声明编码时）的默认解码编码。
+    /// </summary>
+    protected Encoding DefaultPeerEncoding => MyEncoding;
+
     protected int RetryIntervalMs => Math.Clamp(Config.Number(ConfigSection, "retry_interval_ms", 1000), 100, 10000);
     protected int RetryCount => Math.Clamp(Config.Number(ConfigSection, "retry_count", 4), 1, 10);
 
     public override string EndpointSummary() => $"UDP {DefaultPort} / TCP {DefaultPort}";
 
-    static Encoding? ResolveEncoding(string name, bool fallbackToUtf8)
+    protected static Encoding? ResolveEncoding(string name, bool fallbackToUtf8)
     {
         if (string.IsNullOrWhiteSpace(name) || name.Equals("utf-8", StringComparison.OrdinalIgnoreCase) || name.Equals("utf8", StringComparison.OrdinalIgnoreCase))
             return new UTF8Encoding(false);
-        try { return Encoding.GetEncoding(name); }
+        try
+        {
+            var enc = Encoding.GetEncoding(name);
+            // 宽松编解码：飞秋/iptux 对端数据可能夹杂非目标编码字节，不能用 ExceptionFallback 抛异常
+            return Encoding.GetEncoding(enc.CodePage, EncoderFallback.ReplacementFallback, DecoderFallback.ReplacementFallback);
+        }
         catch { return fallbackToUtf8 ? new UTF8Encoding(false) : null; }
     }
 
-    static Encoding ResolveEncoding(string name) => ResolveEncoding(name, fallbackToUtf8: true)!;
+    /// <summary>
+    /// 系统 ANSI 代码页（中文 Windows 为 936/GBK），用于未声明编码的飞秋等老客户端。
+    /// </summary>
+    protected static Encoding? SystemAnsiEncoding()
+    {
+        try
+        {
+            int cp = OperatingSystem.IsWindows() ? NativeAnsiCodePage() : 0;
+            if (cp <= 0) return null;
+            return Encoding.GetEncoding(cp, EncoderFallback.ReplacementFallback, DecoderFallback.ReplacementFallback);
+        }
+        catch { return null; }
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    static extern int GetACP();
+
+    static int NativeAnsiCodePage()
+    {
+        try { return GetACP(); }
+        catch { return 0; }
+    }
+
+    protected static Encoding ResolveEncoding(string name) => ResolveEncoding(name, fallbackToUtf8: true)!;
 
     public override void Start(IProtocolHost host, IPAddress bindAddress, CancellationToken ct)
     {
@@ -370,7 +415,8 @@ abstract class IpmsgProtocolBase(Settings settings) : ProtocolBase(settings)
             ms.WriteByte(0);
             ms.Write(enc.GetBytes("icon-tux.png"));
             ms.WriteByte(0);
-            ms.Write(Encoding.ASCII.GetBytes("utf-8"));
+            // 第 4 段声明我们实际使用的编码，飞秋/iptux 据此切换解码
+            ms.Write(Encoding.ASCII.GetBytes(enc.CodePage == Encoding.UTF8.CodePage ? "utf-8" : enc.WebName));
             ms.WriteByte(0);
             ms.Write(Encoding.ASCII.GetBytes(AppIdMarkerPrefix + Config.Uuid));
             ms.WriteByte(0);
@@ -400,9 +446,10 @@ abstract class IpmsgProtocolBase(Settings settings) : ProtocolBase(settings)
     public override void Announce(IEnumerable<IPEndPoint> targets, bool goodbye = false)
     {
         if (goodbye && hub is not { HasUdp: true }) return;
+        uint utf8Flag = MyEncoding.CodePage == Encoding.UTF8.CodePage ? IPMSG_UTF8OPT : 0u;
         uint cmd = goodbye
             ? (IPMSG_DIALUPOPT | IPMSG_BR_EXIT)
-            : (IPMSG_ABSENCEOPT | IPMSG_UTF8OPT | IPMSG_BR_ENTRY);
+            : (IPMSG_ABSENCEOPT | utf8Flag | IPMSG_BR_ENTRY);
         var packet = BuildPacket(NextPacketNo(), cmd, goodbye ? "" : Config.Name, includeEntryExtra: !goodbye);
         foreach (var ep in targets)
             SendUdp(packet, new IPEndPoint(ep.Address, ep.Port == 0 ? DefaultPort : ep.Port));
@@ -432,25 +479,46 @@ abstract class IpmsgProtocolBase(Settings settings) : ProtocolBase(settings)
         }
     }
 
-    internal static string DecodePayload(byte[] data, int offset, int count, Encoding? fallback, out bool usedLegacyEncoding)
+    internal static string DecodePayload(byte[] data, int offset, int count, Encoding? fallback, bool preferUtf8, out bool usedLegacyEncoding)
     {
         usedLegacyEncoding = false;
         if (count <= 0) return "";
+        if (!preferUtf8 && fallback != null && fallback.CodePage != Encoding.UTF8.CodePage)
+        {
+            usedLegacyEncoding = HasNonAscii(data, offset, count);
+            return TextEncoding(fallback.CodePage).GetString(data, offset, count);
+        }
         try { return new UTF8Encoding(false, true).GetString(data, offset, count); }
         catch (DecoderFallbackException)
         {
             usedLegacyEncoding = true;
             var legacy = fallback != null && fallback.CodePage != Encoding.UTF8.CodePage ? fallback : Gb18030;
-            return legacy.GetString(data, offset, count);
+            return TextEncoding(legacy.CodePage).GetString(data, offset, count);
         }
     }
 
-    static string DecodePayload(byte[] data, int offset, int count, Encoding? fallback) =>
-        DecodePayload(data, offset, count, fallback, out _);
+    internal static string DecodePayload(byte[] data, int offset, int count, Encoding? fallback, out bool usedLegacyEncoding) =>
+        DecodePayload(data, offset, count, fallback, preferUtf8: true, out usedLegacyEncoding);
 
-    internal static bool TryPeekMode(byte[] buffer, out uint mode)
+    static bool HasNonAscii(byte[] data, int offset, int count)
     {
-        mode = 0;
+        for (int i = 0; i < count; i++)
+            if (data[offset + i] >= 0x80) return true;
+        return false;
+    }
+
+    /// <summary>
+    /// 以指定代码页创建的宽松编码（带 replacement fallback，永不抛异常），用于展示类解码。
+    /// </summary>
+    static Encoding TextEncoding(int codePage) =>
+        Encoding.GetEncoding(codePage, EncoderFallback.ReplacementFallback, DecoderFallback.ReplacementFallback);
+
+    static string DecodePayload(byte[] data, int offset, int count, Encoding? fallback, bool preferUtf8 = true) =>
+        DecodePayload(data, offset, count, fallback, preferUtf8, out _);
+
+    internal static bool TryPeekCommand(byte[] buffer, out uint command)
+    {
+        command = 0;
         int colons = 0, start = 0;
         for (int i = 0; i < buffer.Length; i++)
         {
@@ -459,16 +527,20 @@ abstract class IpmsgProtocolBase(Settings settings) : ProtocolBase(settings)
                 colons++;
                 if (colons == 4) start = i + 1;
                 else if (colons == 5)
-                {
-                    if (uint.TryParse(Encoding.ASCII.GetString(buffer, start, i - start), out uint cmd))
-                    {
-                        mode = cmd & 0xFFu;
-                        return true;
-                    }
-                    return false;
-                }
+                    return uint.TryParse(Encoding.ASCII.GetString(buffer, start, i - start), out command);
             }
         }
+        return false;
+    }
+
+    internal static bool TryPeekMode(byte[] buffer, out uint mode)
+    {
+        if (TryPeekCommand(buffer, out uint cmd))
+        {
+            mode = cmd & 0xFFu;
+            return true;
+        }
+        mode = 0;
         return false;
     }
 
@@ -495,8 +567,10 @@ abstract class IpmsgProtocolBase(Settings settings) : ProtocolBase(settings)
         }
 
         string peerKey = PeerKeyFor(remote);
-        var fallbackEnc = advertisedEnc ?? peerEncodings.GetValueOrDefault(peerKey) ?? MyEncoding;
-        string primary = DecodePayload(buffer, segments[0].Offset, segments[0].Length, fallbackEnc, out bool usedLegacy);
+        bool hasUtf8Opt = TryPeekCommand(buffer, out uint peekedCmd) && (peekedCmd & IPMSG_UTF8OPT) != 0;
+        var preferredEnc = advertisedEnc ?? (hasUtf8Opt ? new UTF8Encoding(false) : peerEncodings.GetValueOrDefault(peerKey) ?? DefaultPeerEncoding);
+        bool preferUtf8 = preferredEnc.CodePage == Encoding.UTF8.CodePage;
+        string primary = DecodePayload(buffer, segments[0].Offset, segments[0].Length, preferredEnc, preferUtf8, out bool usedLegacy);
         var parts = primary.Split(':', 6);
         if (parts.Length < 5) return;
 
@@ -513,9 +587,11 @@ abstract class IpmsgProtocolBase(Settings settings) : ProtocolBase(settings)
         if (advertisedEnc != null)
             peerEncodings[peerKey] = advertisedEnc;
         else if (usedLegacy)
-            peerEncodings[peerKey] = fallbackEnc.CodePage != Encoding.UTF8.CodePage ? fallbackEnc : Gb18030;
+            peerEncodings[peerKey] = preferredEnc.CodePage != Encoding.UTF8.CodePage ? preferredEnc : Gb18030;
+        else if (hasUtf8Opt)
+            peerEncodings[peerKey] = new UTF8Encoding(false);
 
-        var effectiveEnc = peerEncodings.GetValueOrDefault(peerKey, MyEncoding);
+        var effectiveEnc = peerEncodings.GetValueOrDefault(peerKey, DefaultPeerEncoding);
 
         uint mode = command & 0xFFu;
         string ip = remote.Address.ToString();
@@ -544,7 +620,8 @@ abstract class IpmsgProtocolBase(Settings settings) : ProtocolBase(settings)
             Host.Remember(new(Id, peerKey, displayName, ip, port, DefaultPlatformName, host, Family: Family, AppId: appId));
             if (mode == IPMSG_BR_ENTRY)
             {
-                var reply = BuildPacket(NextPacketNo(), IPMSG_ABSENCEOPT | IPMSG_UTF8OPT | IPMSG_ANSENTRY, Config.Name, includeEntryExtra: true, targetEncoding: effectiveEnc);
+                uint utf8Flag = effectiveEnc.CodePage == Encoding.UTF8.CodePage ? IPMSG_UTF8OPT : 0u;
+                var reply = BuildPacket(NextPacketNo(), IPMSG_ABSENCEOPT | utf8Flag | IPMSG_ANSENTRY, Config.Name, includeEntryExtra: true, targetEncoding: effectiveEnc);
                 SendUdp(reply, remote);
             }
             return;
@@ -565,14 +642,21 @@ abstract class IpmsgProtocolBase(Settings settings) : ProtocolBase(settings)
 
             if (mode == IPMSG_SENDMSG && (command & IPMSG_FILEATTACHOPT) != 0 && segments.Count >= 2 && segments[1].Length > 0)
             {
-                string extra = DecodePayload(buffer, segments[1].Offset, segments[1].Length, effectiveEnc);
+                bool extraPreferUtf8 = effectiveEnc.CodePage == Encoding.UTF8.CodePage;
+                string extra = DecodePayload(buffer, segments[1].Offset, segments[1].Length, effectiveEnc, extraPreferUtf8, out bool extraUsedLegacy);
+                if (extraUsedLegacy && effectiveEnc.CodePage == Encoding.UTF8.CodePage)
+                {
+                    effectiveEnc = Gb18030;
+                    peerEncodings[peerKey] = Gb18030;
+                }
                 var items = DecodeFileInfos(extra);
                 if (items.Count > 0)
                 {
+                    var receiveEnc = effectiveEnc;
                     lock (workerGate)
                     {
                         receiveWorkers.RemoveAll(t => t.IsCompleted);
-                        receiveWorkers.Add(Task.Run(() => ReceiveAttachmentsAsync(peer, packetNo, items, effectiveEnc, stopToken)));
+                        receiveWorkers.Add(Task.Run(() => ReceiveAttachmentsAsync(peer, packetNo, items, receiveEnc, stopToken)));
                     }
                 }
             }
@@ -587,7 +671,7 @@ abstract class IpmsgProtocolBase(Settings settings) : ProtocolBase(settings)
         if (peer.Key.StartsWith("ip:", StringComparison.Ordinal))
             peer = Host!.Remember(peer with { Key = PeerKeyFor(targetEp), Family = Family });
 
-        var targetEnc = peerEncodings.GetValueOrDefault(peer.Key, MyEncoding);
+        var targetEnc = peerEncodings.GetValueOrDefault(peer.Key, DefaultPeerEncoding);
         uint utf8Flag = targetEnc.CodePage == Encoding.UTF8.CodePage ? IPMSG_UTF8OPT : 0u;
 
         if (text != null)
@@ -614,7 +698,7 @@ abstract class IpmsgProtocolBase(Settings settings) : ProtocolBase(settings)
                 uint attr = isDir ? IPMSG_FILE_DIR : IPMSG_FILE_REGULAR;
                 string name = Path.GetFileName(path).Replace(":", "::");
 
-                offeredFiles[(packetNo, fileId)] = new OfferedFile(path, isDir, size, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+                offeredFiles[(packetNo, fileId)] = new OfferedFile(path, isDir, size, DateTimeOffset.UtcNow.ToUnixTimeSeconds(), targetEnc);
                 extraBuilder.Append($"{fileId}:{name}:{size:x}:{mtime:x}:{attr:x}:14={ctime:x}:\a:");
                 records.Add((path, size));
                 fileId++;
@@ -736,7 +820,7 @@ abstract class IpmsgProtocolBase(Settings settings) : ProtocolBase(settings)
             {
                 uint mode = item.Attr & 0xFFu;
                 if (mode == IPMSG_FILE_REGULAR)
-                    await ReceiveRegularFileAsync(peer, packetNo, item, ct);
+                    await ReceiveRegularFileAsync(peer, packetNo, item, enc, ct);
                 else if (mode == IPMSG_FILE_DIR)
                     await ReceiveDirectoryAsync(peer, packetNo, item, enc, ct);
             }
@@ -749,7 +833,7 @@ abstract class IpmsgProtocolBase(Settings settings) : ProtocolBase(settings)
         }
     }
 
-    async Task ReceiveRegularFileAsync(Peer peer, uint packetNo, IncomingFileInfo item, CancellationToken ct)
+    async Task ReceiveRegularFileAsync(Peer peer, uint packetNo, IncomingFileInfo item, Encoding enc, CancellationToken ct)
     {
         CheckSize(item.Size);
         SafePath(Config.Inbox, item.Name);
@@ -761,7 +845,7 @@ abstract class IpmsgProtocolBase(Settings settings) : ProtocolBase(settings)
 
         using var stream = client.GetStream();
         stream.ReadTimeout = AckTimeoutMs;
-        var req = BuildPacket(NextPacketNo(), IPMSG_FILEATTACHOPT | IPMSG_GETFILEDATA, $"{packetNo:x}:{item.FileId:x}:0");
+        var req = BuildPacket(NextPacketNo(), IPMSG_FILEATTACHOPT | IPMSG_GETFILEDATA, $"{packetNo:x}:{item.FileId:x}:0", targetEncoding: enc);
         await stream.WriteAsync(req, ct);
 
         var temp = Path.Combine(Config.Inbox, ".cs_" + Guid.NewGuid() + ".part");
@@ -793,7 +877,7 @@ abstract class IpmsgProtocolBase(Settings settings) : ProtocolBase(settings)
         await client.ConnectAsync(peer.Ip, peer.Port > 0 ? peer.Port : DefaultPort, timeout.Token);
         using var stream = client.GetStream();
         stream.ReadTimeout = AckTimeoutMs;
-        var req = BuildPacket(NextPacketNo(), IPMSG_FILEATTACHOPT | IPMSG_GETDIRFILES, $"{packetNo:x}:{item.FileId:x}:0");
+        var req = BuildPacket(NextPacketNo(), IPMSG_FILEATTACHOPT | IPMSG_GETDIRFILES, $"{packetNo:x}:{item.FileId:x}:0", targetEncoding: enc);
         await stream.WriteAsync(req, ct);
         await ReceiveDirectoryStreamAsync(stream, peer, item.Name, enc, ct);
     }
@@ -886,7 +970,7 @@ abstract class IpmsgProtocolBase(Settings settings) : ProtocolBase(settings)
                     if (headSize < 5 || headSize > 65536)
                         throw new InvalidDataException($"{DisplayName} 目录头长度无效（{headSize}，已读 {totalRead} 字节）");
                     var restBytes = ReadExact(headSize - 5, true);
-                    string headerBody = DecodePayload(restBytes, 0, restBytes.Length, enc);
+                    string headerBody = DecodePayload(restBytes, 0, restBytes.Length, enc, preferUtf8: enc.CodePage == Encoding.UTF8.CodePage);
                     if (!TryProcessHeader(headerBody, ref currentDir, dirStack, ref depth, ref expanded, dirTimes, stage.FullName, CopyExact, Skip))
                         throw new InvalidDataException(
                             $"{DisplayName} 目录头格式错误（正文 {Convert.ToHexString(restBytes, 0, Math.Min(restBytes.Length, 48))}）");
@@ -1016,7 +1100,7 @@ abstract class IpmsgProtocolBase(Settings settings) : ProtocolBase(settings)
         }
         if (mode == IPMSG_GETDIRFILES && offered.IsDirectory && Directory.Exists(offered.FullPath))
         {
-            SendDirectoryStream(stream, offered.FullPath);
+            SendDirectoryStream(stream, offered.FullPath, offered.Encoding);
             return true;
         }
         return false;
@@ -1048,9 +1132,8 @@ abstract class IpmsgProtocolBase(Settings settings) : ProtocolBase(settings)
         return list.ToArray();
     }
 
-    void SendDirectoryStream(NetworkStream stream, string dirPath)
+    void SendDirectoryStream(NetworkStream stream, string dirPath, Encoding enc)
     {
-        var enc = MyEncoding;
         void WriteHeader(string name, long size, uint attr, DateTime mtime, DateTime ctime)
         {
             long mt = new DateTimeOffset(mtime.ToUniversalTime()).ToUnixTimeSeconds();
