@@ -1,0 +1,49 @@
+<Project>
+  <PropertyGroup>
+    <ChuanshuBuildDate Condition="'$(ChuanshuBuildDate)' == ''">$([System.DateTime]::Now.ToString('yyyy-MM-dd'))</ChuanshuBuildDate>
+  </PropertyGroup>
+
+  <Target Name="ChuanshuInitBuildInfo">
+    <Exec Command="git rev-parse --short HEAD" ConsoleToMSBuild="true" IgnoreExitCode="true" WorkingDirectory="$(MSBuildThisFileDirectory)" StandardOutputImportance="Low">
+      <Output TaskParameter="ConsoleOutput" PropertyName="_ChuanshuGitCommit" />
+    </Exec>
+    <PropertyGroup>
+      <_ChuanshuGitCommit>$([System.String]::Copy('$(_ChuanshuGitCommit)').Trim())</_ChuanshuGitCommit>
+      <_ChuanshuGitCommit Condition="'$(_ChuanshuGitCommit)' == ''">unknown</_ChuanshuGitCommit>
+      <_ChuanshuVersion>1.0.0+$(_ChuanshuGitCommit) ($(ChuanshuBuildDate))</_ChuanshuVersion>
+    </PropertyGroup>
+  </Target>
+
+  <Target Name="ChuanshuSetInformationalVersion"
+          DependsOnTargets="ChuanshuInitBuildInfo;AddSourceRevisionToInformationalVersion"
+          BeforeTargets="GetAssemblyAttributes"
+          Condition="'$(ChuanshuSkipVersion)' != 'true'">
+    <PropertyGroup>
+      <InformationalVersion>$(_ChuanshuVersion)</InformationalVersion>
+    </PropertyGroup>
+  </Target>
+
+  <Target Name="ChuanshuWriteBuildInfo"
+          DependsOnTargets="ChuanshuInitBuildInfo"
+          BeforeTargets="BeforeCompile;CoreCompile"
+          Condition="'$(MSBuildProjectName)' == 'Chuanshu.Core'">
+    <PropertyGroup>
+      <_ChuanshuBuildInfoFile>$(IntermediateOutputPath)ChuanshuBuildInfo.g.cs</_ChuanshuBuildInfoFile>
+    </PropertyGroup>
+    <ItemGroup>
+      <_ChuanshuBuildInfoLines Include="namespace Chuanshu%3B" />
+      <_ChuanshuBuildInfoLines Include="internal static class BuildInfo" />
+      <_ChuanshuBuildInfoLines Include="{" />
+      <_ChuanshuBuildInfoLines Include="    public const string Commit = &quot;$(_ChuanshuGitCommit)&quot;%3B" />
+      <_ChuanshuBuildInfoLines Include="    public const string BuildDate = &quot;$(ChuanshuBuildDate)&quot;%3B" />
+      <_ChuanshuBuildInfoLines Include="    public const string Version = &quot;$(_ChuanshuVersion)&quot;%3B" />
+      <_ChuanshuBuildInfoLines Include="    public const string Display = &quot;版本 $(_ChuanshuGitCommit) · 编译日期 $(ChuanshuBuildDate)&quot;%3B" />
+      <_ChuanshuBuildInfoLines Include="}" />
+    </ItemGroup>
+    <WriteLinesToFile File="$(_ChuanshuBuildInfoFile)" Lines="@(_ChuanshuBuildInfoLines)" Overwrite="true" WriteOnlyWhenDifferent="true" />
+    <ItemGroup>
+      <Compile Include="$(_ChuanshuBuildInfoFile)" />
+      <FileWrites Include="$(_ChuanshuBuildInfoFile)" />
+    </ItemGroup>
+  </Target>
+</Project>

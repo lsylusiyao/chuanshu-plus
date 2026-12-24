@@ -72,6 +72,7 @@ static class Program
         Add("serve", "接收消息和文件", dir, duration);
         Add("chat", "行式聊天", dir);
         Add("info", "显示本机身份和配置", json);
+        Add("version", "显示软件版本（提交号与编译日期）");
         Add("history", "查看记录，可用 --peer 过滤", count, json);
         Add("selftest", "运行多协议（传书 v1/v2、iptux、飞秋）收发与会话分组自检");
         Console.OutputEncoding = new UTF8Encoding(false);
@@ -83,12 +84,14 @@ static class Program
         int count, string[] words)
     {
         if (cmd == "selftest") { SelfTest(); return 0; }
+        if (cmd == "version") { Console.WriteLine($"传书plus  {BuildInfo.Version}"); return 0; }
         var cfg = new Settings(config);
         if (dir != null) cfg.Inbox = Settings.Expand(dir);
         if (cmd == "info")
         {
             var info = new JsonObject
             {
+                ["版本"] = BuildInfo.Version,
                 ["昵称"] = cfg.Name,
                 ["主机名"] = cfg.Host,
                 ["平台"] = cfg.Platform,

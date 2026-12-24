@@ -69,6 +69,9 @@
 # 查看本机身份、默认协议、各协议端口与路径
 chuanshu.cli info
 
+# 查看软件版本（当前提交号与编译日期）
+chuanshu.cli version
+
 # 打开交互式终端界面（TUI）
 chuanshu.cli tui
 

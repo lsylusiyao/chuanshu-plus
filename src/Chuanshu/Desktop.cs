@@ -139,7 +139,7 @@ sealed partial class ChatWindow : Window
                 Menu("主题", () => Task.CompletedTask, children:
                     [Menu("跟随系统", () => ChangeTheme("system")), Menu("浅色", () => ChangeTheme("light")), Menu("深色", () => ChangeTheme("dark"))]),
                 Menu("帮助", () => Dialogs.Message("传书plus 帮助", "单击联系人打开会话，右键查看更多操作。可自由新建/删除分组、点击分组折叠或展开、右键联系人加入或移出分组（默认位于「未分组」）。同一主机上发现不同协议客户端会分会话显示并标注协议，完整启用所有协议的传书plus 显示为「全协议」。拖入、Ctrl+V 粘贴或选择文件和文件夹加入待发送列表，Enter 发送草稿，Shift+Enter 换行。").ShowDialog(this)),
-                Menu("关于", () => Dialogs.Message("关于传书plus", "传书plus · 局域网多协议消息与高速文件传输（支持高速传输、传书 v1/v2、iptux、飞秋）").ShowDialog(this)),
+                Menu("关于", () => Dialogs.Message("关于传书plus", $"传书plus · 局域网多协议消息与高速文件传输（支持高速传输、传书 v1/v2、iptux、飞秋）\n\n{BuildInfo.Display}").ShowDialog(this)),
                 Menu("退出", () => { RequestExit(); return Task.CompletedTask; })
             }
         };
@@ -162,7 +162,7 @@ sealed partial class ChatWindow : Window
         {
             var addresses = string.Join(", ", Settings.Interfaces().Select(i => i.Address));
             var protos = string.Join("\n", node.Protocols.Where(p => p.IsEnabled).Select(p => $"{p.DisplayName}  {p.EndpointSummary()}"));
-            await Dialogs.Message("本机信息", $"昵称  {node.Config.Name}\n默认协议  {ProtocolDisplay.Label(node.Config.DefaultProtocol)}\n地址  {addresses}\n{protos}\n接收目录  {node.Config.Inbox}").ShowDialog(this);
+            await Dialogs.Message("本机信息", $"{BuildInfo.Display}\n昵称  {node.Config.Name}\n默认协议  {ProtocolDisplay.Label(node.Config.DefaultProtocol)}\n地址  {addresses}\n{protos}\n接收目录  {node.Config.Inbox}").ShowDialog(this);
         }), 5);
         Place(root, new Border { Child = side }, 0);
         var main = new Grid { RowDefinitions = new("Auto,*,Auto,Auto"), RowSpacing = 8, Margin = new(18), Background = Brushes.Transparent };
