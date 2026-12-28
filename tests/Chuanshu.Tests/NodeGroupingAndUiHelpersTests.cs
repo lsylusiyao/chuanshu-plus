@@ -106,6 +106,35 @@ public sealed class NodeGroupingAndUiHelpersTests : IDisposable
             Assert.Equal(3, node.History.Read(20, members: Assert.Single(node.Groups())).Count);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Node_MergesV1HistoryIntoFullProtocolSessionAtAnUnambiguousAddress(bool sharedAddress)
+    {
+        var cfg = PersistentSettings();
+        const string firstIp = "10.0.0.1", secondIp = "10.0.0.2", ctyIp = "10.0.0.19";
+        Peer[] full = [new("fast", "instance", "lgq", firstIp, 39903, AppId: "instance"),
+            new("v2", "instance", "lgq", secondIp, 39901, AppId: "instance"),
+            new("feiq", "feiq:" + firstIp, "lgq", firstIp, 2425, AppId: "instance"),
+            new("iptux", "iptux:" + firstIp, "lgq", firstIp, 2425, AppId: "instance")];
+        var legacy = new Peer("v1", "lgq-mac", "dmy", secondIp, 9696, "Linux");
+        var cty = new Peer("v2", "cty-uuid", "CTY", sharedAddress ? secondIp : ctyIp, 39901, AppId: "cty-uuid");
+        using (var history = new History(cfg, persist: true))
+            foreach (var peer in full.Append(legacy).Append(cty))
+                history.Add(new(peer, "in", "text", peer.Key, "", 0, 1000));
+
+        using var node = new Node(cfg);
+        var sessions = node.Groups();
+        var fullGroup = Assert.Single(sessions, group => ProtocolDisplay.IsFullProtocols(group, node.EnabledProtocolIds));
+        Assert.Equal("全协议", ProtocolDisplay.ShortSummary(fullGroup, node.EnabledProtocolIds));
+        Assert.Equal(!sharedAddress, fullGroup.Any(p => p.Proto == "v1"));
+        Assert.Equal(!sharedAddress, node.History.Read(10, members: fullGroup).Any(e => e.Body == legacy.Key));
+        var ctyGroup = Assert.Single(sessions, group => group.Any(p => p.Key == cty.Key));
+        Assert.Equal(cty.Key, Assert.Single(node.History.Read(10, members: ctyGroup)).Body);
+        if (sharedAddress)
+            Assert.Single(Assert.Single(sessions, group => group.Any(p => p.Proto == "v1")));
+    }
+
     Settings PersistentSettings()
     {
         var cfgPath = Path.Combine(root.FullName, "group.json");

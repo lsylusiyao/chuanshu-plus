@@ -191,14 +191,10 @@ sealed class Node : IProtocolHost, IDisposable
             if (instance == null && proto is "fast" or "v2" && !key.StartsWith("ip:", StringComparison.Ordinal))
                 instance = key; // Older databases did not store AppId for these UUID-based protocols.
             return instance is { Length: > 0 } ? (Instance: instance, Proto: "", Key: "") : (Instance: "", Proto: proto, Key: key);
-        }).Select(g => g.SelectMany(endpoints => endpoints).ToArray());
+        }).Select(g => g.SelectMany(endpoints => endpoints).ToArray()).ToArray();
 
         string defaultProto = Config.DefaultProtocol;
-        return identities.GroupBy(g => (
-                Chuanshu: g.Any(p => p.EffectiveFamily == "chuanshu"),
-                Ip: g.All(p => p.Ip == g[0].Ip) ? g[0].Ip : ""))
-            .SelectMany(bucket => bucket.Key.Chuanshu && bucket.Key.Ip.Length > 0 ? SessionsAtAddress(bucket) : bucket)
-            .Select(g => g
+        return MergeAddressSessions(identities).Select(g => g
                 .OrderByDescending(Online)
                 .ThenByDescending(p => p.Proto.Equals(defaultProto, StringComparison.OrdinalIgnoreCase))
                 .ThenByDescending(p => ProtocolPriority(p.Proto))
@@ -212,12 +208,45 @@ sealed class Node : IProtocolHost, IDisposable
             .ToArray();
     }
 
-    static IEnumerable<Peer[]> SessionsAtAddress(IEnumerable<Peer[]> identities)
+    static IEnumerable<Peer[]> MergeAddressSessions(Peer[][] identities)
     {
-        // Weak matches are local to one address, never links between addresses. An identity
-        // with several addresses, e.g. a shared MAC or a stale endpoint, cannot be a bridge.
-        var groups = identities.ToArray();
-        if (groups.Length == 1) return groups;
+        var byAddress = identities.Where(g => g.Any(p => p.EffectiveFamily == "chuanshu"))
+            .SelectMany(g => g.Select(p => p.Ip).Where(ip => ip.Length > 0).Distinct().Select(ip => (Ip: ip, Group: g)))
+            .ToLookup(e => e.Ip, e => e.Group);
+        var assigned = new HashSet<Peer[]>();
+        var legacyMatches = new Dictionary<Peer[], Peer[]?>();
+        foreach (var address in byAddress)
+        {
+            var local = address.Where(g => g.All(p => p.Ip == address.Key)).ToArray();
+            if (local.Length != address.Count())
+            {
+                // A standalone v1 identity may join a multi-address instance, but must never
+                // choose between address owners or let a shared MAC connect other sessions.
+                if (local is [var legacy] && address.Count() == 2 && legacy.All(p => p.Proto == "v1"))
+                {
+                    var owner = address.First(g => g != legacy);
+                    if (owner.Any(p => p.Proto is "fast" or "v2") && !owner.Any(p => p.Proto == "v1"))
+                        legacyMatches[owner] = legacyMatches.ContainsKey(owner) ? null : legacy;
+                }
+                local = local.Where(g => !g.Any(p => p.Proto == "v1") || g.Any(p => p.Proto != "v1")).ToArray();
+            }
+            assigned.UnionWith(local);
+            foreach (var session in SessionsAtAddress(local)) yield return session;
+        }
+        foreach (var (owner, legacy) in legacyMatches)
+        {
+            if (legacy == null) continue;
+            assigned.Add(owner);
+            assigned.Add(legacy);
+            yield return [.. owner, .. legacy];
+        }
+        foreach (var group in identities)
+            if (!assigned.Contains(group)) yield return group;
+    }
+
+    static IEnumerable<Peer[]> SessionsAtAddress(Peer[][] groups)
+    {
+        if (groups.Length < 2) return groups;
         int fast = 0, v1 = 0, v2 = 0, instances = 0;
         foreach (var group in groups)
         {
