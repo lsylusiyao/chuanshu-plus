@@ -282,12 +282,14 @@ public sealed class ProtocolAndTransferTests : IDisposable
         public override int DefaultPort => 55555;
         public override int Priority => 50;
         public string? LastSentText { get; private set; }
+        public Peer? LastPeer { get; private set; }
         public override void Start(IProtocolHost host, IPAddress bindAddress, CancellationToken ct) => Host = host;
         public override void Announce(IEnumerable<IPEndPoint> targets, bool goodbye = false) { }
         public override string EndpointSummary() => "UDP 55555";
         public override Task SendAsync(Peer peer, string? text, string[] paths, CancellationToken ct)
         {
             LastSentText = text;
+            LastPeer = peer;
             Host?.Record(peer, "out", "text", text ?? "");
             return Task.CompletedTask;
         }
@@ -308,6 +310,23 @@ public sealed class ProtocolAndTransferTests : IDisposable
 
         Assert.Equal("扩展协议你好", custom.LastSentText);
         Assert.Single(node.History.Read(10));
+    }
+
+    [Fact]
+    public async Task Node_DirectSendUsesRequestedAddressEvenWhenInstanceHasOtherEndpoints()
+    {
+        var cfgPath = Path.Combine(root.FullName, "direct.json");
+        File.WriteAllText(cfgPath, """{"identity":{"mac":"local-mac","uuid":"local-uuid"}}""");
+        var cfg = new Settings(cfgPath);
+        using var custom = new FakeCustomProtocol(cfg);
+        using var node = new Node(cfg, persist: false, protocols: [custom]);
+        node.Remember(new("custom", "instance", "对端", "10.0.0.1", 55555, AppId: "instance"));
+        node.AddOfflineContacts([new("custom", "instance", "对端", "10.0.0.2", 55555)]);
+
+        await node.Send("10.0.0.2:55556", "auto", "直连", []);
+
+        Assert.Equal("10.0.0.2", custom.LastPeer?.Ip);
+        Assert.Equal(55556, custom.LastPeer?.Port);
     }
 
     [Fact]

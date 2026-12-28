@@ -42,6 +42,78 @@ public sealed class NodeGroupingAndUiHelpersTests : IDisposable
         Assert.False(ProtocolDisplay.MatchesTerminalGroup(merged[0], "飞秋", node.EnabledProtocolIds));
     }
 
+    [Theory]
+    [InlineData("saved")]
+    [InlineData("online")]
+    [InlineData("shared-name")]
+    [InlineData("shared-mac")]
+    [InlineData("stale-address")]
+    public void Node_KeepsDistinctDevicesAndTheirHistorySeparate(string bridge)
+    {
+        var cfg = PersistentSettings();
+        const string lgqIp = "10.0.0.131", ctyIp = "10.0.0.19";
+        Peer[] lgq = [new("fast", "lgq-fast", "lgq", lgqIp, 39903, "Linux"),
+            new("v2", "lgq-v2", "lgq", lgqIp, 39901, "Linux"),
+            new("v2", "dmy-v2", "dmy", lgqIp, 39901, "Linux")];
+        var ctyFast = new Peer("fast", "cty-fast", "CTY", ctyIp, 39903, "Linux");
+        var ctyV2 = new Peer("v2", "cty-v2", "CTY", ctyIp, 39901, "Linux");
+        using (var history = new History(cfg, persist: true))
+            foreach (var p in lgq.Append(ctyFast).Append(ctyV2))
+                history.Add(new(p, "in", "text", p.Key, "", 0, 1000));
+
+        using var node = new Node(cfg);
+        var legacy = new Peer("v1", "shared-mac", "lgq", lgqIp, 9696, "Linux");
+        switch (bridge)
+        {
+            case "online":
+                foreach (var p in lgq.Append(ctyFast).Append(ctyV2)) node.Remember(p with { AppId = p.Key });
+                break;
+            case "shared-name": node.Remember(legacy with { Ip = ctyIp }); break;
+            case "shared-mac":
+                node.Remember(legacy);
+                node.Remember(legacy with { Name = "CTY", Ip = ctyIp });
+                break;
+            case "stale-address": node.AddOfflineContacts([ctyV2 with { Ip = lgqIp }]); break;
+        }
+
+        var groups = node.Groups();
+        var lgqGroup = Assert.Single(groups, g => g.Any(p => p.Key == "lgq-fast"));
+        Assert.Equal(["dmy-v2", "lgq-fast", "lgq-v2"], node.History.Read(20, members: lgqGroup).Select(e => e.Body).Order().ToArray());
+        var ctyGroup = Assert.Single(groups, g => g.Any(p => p.Key == "cty-fast"));
+        Assert.Equal(bridge == "stale-address" ? ["cty-fast"] : new[] { "cty-fast", "cty-v2" },
+            node.History.Read(20, members: ctyGroup).Select(e => e.Body).Order().ToArray());
+        if (bridge == "stale-address")
+        {
+            var uncertain = Assert.Single(groups, g => g.Any(p => p.Key == "cty-v2"));
+            Assert.Equal("cty-v2", Assert.Single(node.History.Read(20, members: uncertain)).Body);
+        }
+    }
+
+    [Fact]
+    public void Node_MergesMatchingInstanceAcrossAddressesAndRestarts()
+    {
+        var cfg = PersistentSettings();
+        Peer[] endpoints = [new("fast", "instance", "传书plus", "10.0.0.1", 39903, AppId: "instance"),
+            new("v2", "instance", "传书plus", "10.0.0.2", 39901, AppId: "instance"),
+            new("feiq", "feiq:10.0.0.3", "传书plus", "10.0.0.3", 2425, AppId: "instance")];
+        using (var node = new Node(cfg))
+        {
+            foreach (var peer in endpoints)
+                node.Record(node.Remember(peer), "in", "text", peer.Proto);
+            Assert.Equal(3, Assert.Single(node.Groups()).Length);
+        }
+        using (var node = new Node(cfg))
+            Assert.Equal(3, node.History.Read(20, members: Assert.Single(node.Groups())).Count);
+    }
+
+    Settings PersistentSettings()
+    {
+        var cfgPath = Path.Combine(root.FullName, "group.json");
+        var dbPath = System.Text.Json.JsonSerializer.Serialize(Path.Combine(root.FullName, "history.db"));
+        File.WriteAllText(cfgPath, $$"""{"identity":{"mac":"local-mac","uuid":"local-uuid"},"history":{"db":{{dbPath}}} }""");
+        return new Settings(cfgPath);
+    }
+
     [Fact]
     public void Node_PlaceholderIpNameDoesNotOverwriteKnownName()
     {

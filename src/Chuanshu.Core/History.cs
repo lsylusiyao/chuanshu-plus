@@ -30,6 +30,7 @@ sealed class History : IDisposable
             CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY AUTOINCREMENT,proto TEXT NOT NULL,peer_key TEXT NOT NULL,peer_name TEXT,direction TEXT NOT NULL,kind TEXT NOT NULL,content TEXT,file_name TEXT,file_path TEXT,file_size INTEGER DEFAULT 0,ts REAL NOT NULL);
             CREATE INDEX IF NOT EXISTS idx_msg_peer ON messages(proto,peer_key,id);
             CREATE TABLE IF NOT EXISTS peers(proto TEXT NOT NULL,peer_key TEXT NOT NULL,name TEXT,host TEXT,platform TEXT,ip TEXT,port INTEGER,last_ts REAL,PRIMARY KEY(proto,peer_key));
+            CREATE TABLE IF NOT EXISTS peer_instances(proto TEXT NOT NULL,peer_key TEXT NOT NULL,ip TEXT NOT NULL,app_id TEXT NOT NULL,PRIMARY KEY(proto,peer_key));
             """;
         cmd.ExecuteNonQuery();
     }
@@ -45,6 +46,13 @@ sealed class History : IDisposable
                 VALUES($v,$k,$n,$dir,$kind,$body,$file,$path,$size,$time);
                 INSERT OR REPLACE INTO peers VALUES($v,$k,$n,$host,$platform,$ip,$port,$time);
                 """;
+            if (e.Peer.AppId.Length > 0)
+            {
+                cmd.CommandText += "INSERT OR REPLACE INTO peer_instances VALUES($v,$k,$ip,$app);";
+                cmd.Parameters.AddWithValue("$app", e.Peer.AppId);
+            }
+            else
+                cmd.CommandText += "DELETE FROM peer_instances WHERE proto=$v AND peer_key=$k AND ip<>$ip;";
             if (limit > 0) cmd.CommandText += "DELETE FROM messages WHERE id <= (SELECT id FROM messages ORDER BY id DESC LIMIT 1 OFFSET $limit);";
             foreach (var (key, value) in new (string, object)[] { ("v", e.Peer.Proto), ("k", e.Peer.Key), ("n", e.Peer.Name), ("dir", e.Direction), ("kind", e.Kind), ("body", e.Body), ("file", Path.GetFileName(e.Path)), ("path", e.Path), ("size", e.Size), ("time", e.Time), ("host", e.Peer.Host), ("platform", e.Peer.Platform), ("ip", e.Peer.Ip), ("port", e.Peer.Port), ("limit", limit) })
                 cmd.Parameters.AddWithValue("$" + key, value);
@@ -58,10 +66,14 @@ sealed class History : IDisposable
         lock (gate)
         {
             using var cmd = db.CreateCommand();
-            cmd.CommandText = "SELECT proto,peer_key,coalesce(name,peer_key),coalesce(ip,''),coalesce(port,0),coalesce(platform,''),coalesce(host,'') FROM peers";
+            cmd.CommandText = """
+                SELECT p.proto,p.peer_key,coalesce(p.name,p.peer_key),coalesce(p.ip,''),coalesce(p.port,0),
+                       coalesce(p.platform,''),coalesce(p.host,''),coalesce(i.app_id,'')
+                FROM peers p LEFT JOIN peer_instances i ON p.proto=i.proto AND p.peer_key=i.peer_key AND p.ip=i.ip
+                """;
             using var r = cmd.ExecuteReader();
             var result = new List<Peer>();
-            while (r.Read()) result.Add(new(r.GetString(0), r.GetString(1), r.GetString(2), r.GetString(3), r.GetInt32(4), r.GetString(5), r.GetString(6)));
+            while (r.Read()) result.Add(new(r.GetString(0), r.GetString(1), r.GetString(2), r.GetString(3), r.GetInt32(4), r.GetString(5), r.GetString(6), AppId: r.GetString(7)));
             return result;
         }
     }

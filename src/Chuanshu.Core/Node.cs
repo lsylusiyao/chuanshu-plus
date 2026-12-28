@@ -181,43 +181,24 @@ sealed class Node : IProtocolHost, IDisposable
                 if (expiry < earliestExpiry) earliestExpiry = expiry;
             }
         }
-        var sets = all.Select(p => new List<Peer> { p }).ToList();
-        var uniqueNames = all
-            .GroupBy(p => (p.EffectiveFamily, p.Name))
-            .ToDictionary(
-                g => g.Key,
-                g => g.Select(p => (p.Proto, p.Key)).Distinct().GroupBy(k => k.Proto).All(v => v.Count() == 1));
-
-        bool Same(Peer a, Peer b)
+        // Resolve protocol keys and explicit instance IDs before considering address hints.
+        var identities = all.GroupBy(p => (p.Proto, p.Key)).GroupBy(endpoints =>
         {
-            if (a.Proto == b.Proto && a.Key == b.Key) return true;
-            // Same protocol family (e.g. Chuanshu v1 & v2 on the same machine) -> merge into one session.
-            if (a.EffectiveFamily == b.EffectiveFamily)
-            {
-                if (a.Ip.Length > 0 && a.Ip == b.Ip) return true;
-                if (a.Proto != b.Proto && a.Name == b.Name &&
-                    uniqueNames[(a.EffectiveFamily, a.Name)] &&
-                    (a.Platform == b.Platform || a.Platform == "" || b.Platform == ""))
-                    return true;
-                return false;
-            }
-            // Different protocol families (e.g. Chuanshu vs iptux):
-            // Keep separate sessions unless both endpoints belong to the exact same 传书plus instance (matching AppId).
-            return a.AppId.Length > 0 && a.AppId == b.AppId;
-        }
-
-        for (int i = 0; i < sets.Count; i++)
-            for (int j = i + 1; j < sets.Count;)
-                if (sets[i].Any(a => sets[j].Any(b => Same(a, b))))
-                {
-                    sets[i].AddRange(sets[j]);
-                    sets.RemoveAt(j);
-                    j = i + 1;
-                }
-                else j++;
+            var (proto, key) = endpoints.Key;
+            var instance = endpoints.FirstOrDefault(p => p.AppId.Length > 0)?.AppId;
+            if (instance != null && endpoints.Any(p => p.AppId.Length > 0 && p.AppId != instance))
+                return (Instance: "", Proto: proto, Key: key);
+            if (instance == null && proto is "fast" or "v2" && !key.StartsWith("ip:", StringComparison.Ordinal))
+                instance = key; // Older databases did not store AppId for these UUID-based protocols.
+            return instance is { Length: > 0 } ? (Instance: instance, Proto: "", Key: "") : (Instance: "", Proto: proto, Key: key);
+        }).Select(g => g.SelectMany(endpoints => endpoints).ToArray());
 
         string defaultProto = Config.DefaultProtocol;
-        return sets.Select(g => g
+        return identities.GroupBy(g => (
+                Chuanshu: g.Any(p => p.EffectiveFamily == "chuanshu"),
+                Ip: g.All(p => p.Ip == g[0].Ip) ? g[0].Ip : ""))
+            .SelectMany(bucket => bucket.Key.Chuanshu && bucket.Key.Ip.Length > 0 ? SessionsAtAddress(bucket) : bucket)
+            .Select(g => g
                 .OrderByDescending(Online)
                 .ThenByDescending(p => p.Proto.Equals(defaultProto, StringComparison.OrdinalIgnoreCase))
                 .ThenByDescending(p => ProtocolPriority(p.Proto))
@@ -229,6 +210,27 @@ sealed class Node : IProtocolHost, IDisposable
             .ThenBy(g => g[0].EffectiveFamily, StringComparer.OrdinalIgnoreCase)
             .ThenBy(g => g[0].Key)
             .ToArray();
+    }
+
+    static IEnumerable<Peer[]> SessionsAtAddress(IEnumerable<Peer[]> identities)
+    {
+        // Weak matches are local to one address, never links between addresses. An identity
+        // with several addresses, e.g. a shared MAC or a stale endpoint, cannot be a bridge.
+        var groups = identities.ToArray();
+        if (groups.Length == 1) return groups;
+        int fast = 0, v1 = 0, v2 = 0, instances = 0;
+        foreach (var group in groups)
+        {
+            if (group.Any(p => p.Proto == "fast")) fast++;
+            if (group.Any(p => p.Proto == "v1")) v1++;
+            if (group.Any(p => p.Proto == "v2")) v2++;
+            if (group.Any(p => p.Proto == "fast" && !p.Key.StartsWith("ip:", StringComparison.Ordinal)
+                            || p.EffectiveFamily != "chuanshu" && p.AppId.Length > 0)) instances++;
+        }
+        if (instances > 1 || fast > 1 || v1 > 1 || (fast == 0 && v2 > 1)) return groups;
+
+        // Official v2 clients use their own UUIDs even when they coexist with 传书plus.
+        return [groups.SelectMany(g => g).ToArray()];
     }
 
     static bool LocalSubnet(string ip)
@@ -346,7 +348,7 @@ sealed class Node : IProtocolHost, IDisposable
         if (direct)
         {
             var ip = endpoint!.Address.ToString();
-            candidates = matches.SelectMany(g => g).ToList();
+            candidates = matches.SelectMany(g => g).Where(p => p.Ip == ip).ToList();
             foreach (var proto in Protocols.Where(p => p.IsEnabled))
             {
                 if (!candidates.Any(c => c.Proto.Equals(proto.Id, StringComparison.OrdinalIgnoreCase)))
